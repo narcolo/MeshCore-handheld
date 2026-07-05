@@ -42,27 +42,26 @@
 ////////////////////////////////////////////////////////////////////////////////
 // I2C pin definition
 
-#define WIRE_INTERFACES_COUNT 2
+// this board runs a single I2C bus (OLED); real pins are set via Wire.setPins()
+// in FaketecHandheldBoard::begin() from PIN_BOARD_SDA/PIN_BOARD_SCL
+#define WIRE_INTERFACES_COUNT 1
 
-#define PIN_WIRE_SDA         (6)
+#define PIN_WIRE_SDA         (8)
 #define PIN_WIRE_SCL         (7)
-#define PIN_WIRE1_SDA        (13)
-#define PIN_WIRE1_SCL        (14)
 
 ////////////////////////////////////////////////////////////////////////////////
 // SPI pin definition
+// IMPORTANT: unlike the FakeTec, this board wires the HT-RA62 SPI to
+// P1.11/P0.02/P1.15 (Arduino 12/15/14). Arduino 2/3/4 are RXEN/JOY_DOWN/
+// JOY_LEFT here — the default SPI bus must NOT claim them.
 
-#define SPI_INTERFACES_COUNT 2
+#define SPI_INTERFACES_COUNT 1
 
-#define PIN_SPI_SCK          (2)
-#define PIN_SPI_MISO         (3)
-#define PIN_SPI_MOSI         (4)
+#define PIN_SPI_SCK          (12)
+#define PIN_SPI_MISO         (15)
+#define PIN_SPI_MOSI         (14)
 
-#define PIN_SPI_NSS          (5)
-
-#define PIN_SPI1_SCK         (18)
-#define PIN_SPI1_MISO        (19)
-#define PIN_SPI1_MOSI        (20)
+#define PIN_SPI_NSS          (13)
 
 ////////////////////////////////////////////////////////////////////////////////
 // Builtin LEDs

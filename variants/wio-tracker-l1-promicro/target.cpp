@@ -15,12 +15,15 @@ EnvironmentSensorManager sensors = EnvironmentSensorManager();
 
 #ifdef DISPLAY_CLASS
   DISPLAY_CLASS display;
-  MomentaryButton user_btn(PIN_USER_BTN, 1000, true, false, false);
-  MomentaryButton joystick_up(JOYSTICK_UP, 1000, true, false, false);
-  MomentaryButton joystick_down(JOYSTICK_DOWN, 1000, true, false, false);
-  MomentaryButton joystick_left(JOYSTICK_LEFT, 1000, true, false, false);
-  MomentaryButton joystick_right(JOYSTICK_RIGHT, 1000, true, false, false);
-  MomentaryButton back_btn(PIN_BACK_BTN, 1000, true, false, true);
+  // args: (pin, long_press_ms, reverse=active-low, pulldownup=use internal pull-up, multiclick)
+  // pulldownup MUST be true: begin() otherwise reconfigures the pin as a floating
+  // input (no external pull resistors on this board) causing phantom presses
+  MomentaryButton user_btn(PIN_USER_BTN, 1000, true, true, false);
+  MomentaryButton joystick_up(JOYSTICK_UP, 1000, true, true, false);
+  MomentaryButton joystick_down(JOYSTICK_DOWN, 1000, true, true, false);
+  MomentaryButton joystick_left(JOYSTICK_LEFT, 1000, true, true, false);
+  MomentaryButton joystick_right(JOYSTICK_RIGHT, 1000, true, true, false);
+  MomentaryButton back_btn(PIN_BACK_BTN, 1000, true, true, true);
 #endif
 
 bool radio_init() {
