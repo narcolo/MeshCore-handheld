@@ -16,7 +16,9 @@
 #endif
 
 class SSD1306Display : public DisplayDriver {
-  Adafruit_SSD1306 display;
+protected:
+  Adafruit_SSD1306 display;   // protected (not private) so board-specific subclasses can call setFont()
+private:
   bool _isOn;
   uint8_t _color;
   RefCountedDigitalPin* _peripher_power;

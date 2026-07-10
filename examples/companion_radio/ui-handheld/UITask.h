@@ -21,6 +21,7 @@
 
 #include "../AbstractUITask.h"
 #include "../NodePrefs.h"
+#include "Nav.h"
 
 class UITask : public AbstractUITask {
   DisplayDriver* _display;
@@ -53,7 +54,14 @@ class UITask : public AbstractUITask {
   UIScreen* msg_preview;
   UIScreen* menu;
   UIScreen* dummy;
+  UIScreen* contacts_menu;
+  UIScreen* contact_list;
+  UIScreen* contact_detail;
+  UIScreen* rename_node;
+  UIScreen* font_test;   // TEMPORARY debug screen -- remove once PolishFont5x7 is confirmed correct
   UIScreen* curr;
+
+  NavStack _nav;   // real push/pop navigation for the Contacts submenu tree (see Nav.h)
 
   void userLedHandler();
 
@@ -64,6 +72,10 @@ class UITask : public AbstractUITask {
   char handleTripleClick(char c);
 
   void setCurrScreen(UIScreen* c);
+
+  // NavStack::ApplyFn trampoline -- static so it can be passed as a plain
+  // function pointer, but still a member so it can reach private setCurrScreen().
+  static void applyScreen(void* ctx, UIScreen* screen);
 
 public:
 
@@ -78,6 +90,8 @@ public:
   void gotoMenuScreen();
   void gotoHomePage(uint8_t page);
   void gotoDummyScreen(const char* title);
+  void gotoRenameNode();
+  void gotoFontTest();   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
   void showAlert(const char* text, int duration_millis);
   int  getMsgCount() const { return _msgcount; }
   bool hasDisplay() const { return _display != NULL; }
@@ -92,6 +106,8 @@ public:
   }
 
   void toggleBuzzer();
+  // TODO: GPS not planned for this board — strip getGPSState()/toggleGPS() and the
+  // SENSORS-page GPS toggle once the sensors page is revisited.
   bool getGPSState();
   void toggleGPS();
 

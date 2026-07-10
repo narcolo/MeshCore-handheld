@@ -2,6 +2,8 @@
 #include <helpers/TxtDataHelpers.h>
 #include "../MyMesh.h"
 #include "target.h"
+#include "Nav.h"
+#include "Widgets.h"
 #ifdef WIFI_SSID
   #include <WiFi.h>
 #endif
@@ -481,88 +483,278 @@ public:
   }
 };
 
-class MenuScreen : public UIScreen {
+// Temporary debug aid: shows all 16 Polish glyphs in numbered groups
+// (group N = base-lower, base-upper, diacritic-lower, diacritic-upper) so
+// mismatches between "what should render" and "what actually renders" can
+// be pinned down precisely instead of guessed from a photo. Reachable via
+// the "Time" menu item for now -- remove once the font is confirmed correct.
+class FontTestScreen : public UIScreen {
   UITask* _task;
-  int _sel, _top;
-
-  static const int VISIBLE_ROWS = 4;
-  static const int NUM_ITEMS = 12;
-  static const int ROW_H = 12;
-
-  const char* items[NUM_ITEMS] = {
-    "Messages", "Contacts", "Channels", "Adverts", "Radio",
-    "Bluetooth", "Sound", "GPS", "Time", "System", "Tools",
-    "Shutdown"
-  };
-
-  void scrollToSel() {
-    if (_sel < _top) _top = _sel;
-    if (_sel >= _top + VISIBLE_ROWS) _top = _sel - (VISIBLE_ROWS - 1);
-  }
-
 public:
-  MenuScreen(UITask* task) : _task(task), _sel(0), _top(0) { }
+  explicit FontTestScreen(UITask* task) : _task(task) { }
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
     display.setColor(DisplayDriver::YELLOW);
     display.setCursor(0, 0);
-    display.print("Main menu");
-    display.drawRect(0, 11, display.width(), 1);  // horiz line
+    display.print("UTF8 transcoded");
+    display.drawRect(0, 11, display.width(), 1);
+
+    // Same literal UTF-8 source text as the earlier raw test, but this time
+    // routed through translateUTF8ToBlocks() (PolishSSD1306Display's override)
+    // before printing -- confirms the paired-byte UTF-8 decode lands each
+    // letter on its correct 0x80-0x91 codepoint instead of the raw per-byte
+    // collisions seen without transcoding.
+    display.setColor(DisplayDriver::LIGHT);
+    char line[32];
+    display.setCursor(0, 14);
+    display.translateUTF8ToBlocks(line, "aAąĄcCćĆeEęĘlLł", sizeof(line));
+    display.print(line);
+    display.setCursor(0, 26);
+    display.translateUTF8ToBlocks(line, "ŁnNńŃoOóÓsSśŚzZ", sizeof(line));
+    display.print(line);
+    display.setCursor(0, 38);
+    display.translateUTF8ToBlocks(line, "żŻźŹ", sizeof(line));
+    display.print(line);
+    return 5000;
+  }
+
+  bool handleInput(char c) override {
+    if (c == KEY_CANCEL || c == KEY_LEFT || c == KEY_ENTER) {
+      _task->gotoMenuScreen();
+      return true;
+    }
+    return false;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Root menu + Contacts submenu, built on NavStack/ListMenuScreen/FormScreen
+// (Nav.h, Widgets.h). Real push/pop navigation: CANCEL inside the Contacts
+// subtree pops one level (contact detail -> contact list -> Contacts menu ->
+// main menu), it doesn't jump straight back to the main menu like the old
+// flat MenuScreen did.
+//
+// A handful of root items (Messages, Adverts, Radio, ...) don't push a fixed
+// screen -- they configure the shared HomeScreen/DummyScreen singleton first
+// (setPage()/setTitle()) via UITask's existing gotoHomePage()/gotoDummyScreen(),
+// exactly as before. Those go through MenuItem::onEnter rather than ::target,
+// and deliberately bypass NavStack (same as HomeScreen/DummyScreen's own
+// CANCEL handling, which still calls _task->gotoMenuScreen() directly) --
+// there is no submenu tree under them yet, so there's nothing to desync.
+// ---------------------------------------------------------------------------
+static void act_messages(void* ctx)  { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::RECENT); }
+static void act_channels(void* ctx)  { ((UITask*)ctx)->gotoDummyScreen("Channels"); }
+static void act_adverts(void* ctx)   { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::ADVERT); }
+static void act_radio(void* ctx)     { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::RADIO); }
+static void act_bluetooth(void* ctx) { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::BLUETOOTH); }
+static void act_time(void* ctx)      { ((UITask*)ctx)->gotoFontTest(); }  // TEMPORARY: was gotoDummyScreen("Time")
+static void act_system(void* ctx)    { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::FIRST); }
+static void act_tools(void* ctx)     { ((UITask*)ctx)->gotoDummyScreen("Tools"); }
+static void act_shutdown(void* ctx)  { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::SHUTDOWN); }
+static void act_rename_node(void* ctx) { ((UITask*)ctx)->gotoRenameNode(); }
+
+// Read-only "dashboard" for one contact: name (title) + a few detail lines.
+// Built out of FormScreen/LabelWidget rather than a bespoke render() -- the
+// widgets just point at this screen's own buffers, which setContact() refills
+// before each push, so FormScreen always draws current data without knowing
+// anything about ContactInfo.
+class ContactDetailScreen : public UIScreen {
+public:
+  explicit ContactDetailScreen(NavStack* nav)
+    : _line1(_buf1), _line2(_buf2), _line3(_buf3),
+      _widgets{ &_line1, &_line2, &_line3 },   // must be set here, not in the body --
+      _form(nav, _title, _widgets, 3) {        // _form's ctor reads _widgets[i] immediately
+    strcpy(_title, "Contact");
+  }
+
+  void setContact(const ContactInfo& c, mesh::RTCClock* rtc) {
+    display.translateUTF8ToBlocks(_title, c.name, sizeof(_title));
+
+    const char* type_name;
+    switch (c.type) {
+      case ADV_TYPE_CHAT:     type_name = "chat"; break;
+      case ADV_TYPE_REPEATER: type_name = "repeater"; break;
+      case ADV_TYPE_ROOM:     type_name = "room"; break;
+      case ADV_TYPE_SENSOR:   type_name = "sensor"; break;
+      default:                type_name = "unknown"; break;
+    }
+    snprintf(_buf1, sizeof(_buf1), "Type: %s", type_name);
+
+    if (c.out_path_len == OUT_PATH_UNKNOWN) {
+      strcpy(_buf2, "Path: flood");
+    } else {
+      snprintf(_buf2, sizeof(_buf2), "Path: %d hop(s)", (int)c.out_path_len);
+    }
+
+    int secs = rtc->getCurrentTime() - c.last_advert_timestamp;
+    char agebuf[16];
+    if (secs < 0) {
+      strcpy(agebuf, "unknown");
+    } else if (secs < 60) {
+      sprintf(agebuf, "%ds", secs);
+    } else if (secs < 60 * 60) {
+      sprintf(agebuf, "%dm", secs / 60);
+    } else {
+      sprintf(agebuf, "%dh", secs / (60 * 60));
+    }
+    snprintf(_buf3, sizeof(_buf3), "Last advert: %s ago", agebuf);
+  }
+
+  int render(DisplayDriver& display) override { return _form.render(display); }
+  bool handleInput(char c) override { return _form.handleInput(c); }
+
+private:
+  char _title[32];
+  char _buf1[32], _buf2[32], _buf3[32];
+  LabelWidget _line1, _line2, _line3;
+  Widget* _widgets[3];
+  FormScreen _form;
+};
+
+// TextFieldWidget on real hardware: rename this node's advert name. Unlike
+// contacts (added via advert/BLE -- there's no legitimate on-device "type a
+// 32-byte pubkey" flow), renaming is a genuine on-device text-entry use case.
+//
+// reload() must be called (by UITask::gotoRenameNode(), below) every time
+// before this screen is pushed, so the field always starts from the current
+// name rather than whatever was left over from a prior edit/cancel.
+class RenameNodeScreen : public UIScreen {
+public:
+  RenameNodeScreen(NavStack* nav, NodePrefs* prefs)
+    : _prefs(prefs), _nav(nav),
+      _field("Name", _buf, sizeof(_buf)),
+      _save("Save", &doSave, this),
+      _cancel("Cancel", &doCancel, this),
+      _widgets{ &_field, &_save, &_cancel },   // must be set here, not in the body --
+      _form(nav, "Rename node", _widgets, 3) { // _form's ctor reads _widgets[i] immediately
+    _buf[0] = 0;
+  }
+
+  void reload() {
+    strncpy(_buf, _prefs->node_name, sizeof(_buf) - 1);
+    _buf[sizeof(_buf) - 1] = 0;
+  }
+
+  int render(DisplayDriver& display) override { return _form.render(display); }
+  bool handleInput(char c) override { return _form.handleInput(c); }
+
+private:
+  static void doSave(void* ctx) {
+    RenameNodeScreen* self = (RenameNodeScreen*)ctx;
+    strncpy(self->_prefs->node_name, self->_buf, sizeof(self->_prefs->node_name) - 1);
+    self->_prefs->node_name[sizeof(self->_prefs->node_name) - 1] = 0;
+    the_mesh.savePrefs();
+    self->_nav->pop();
+  }
+
+  static void doCancel(void* ctx) {
+    ((RenameNodeScreen*)ctx)->_nav->pop();
+  }
+
+  NodePrefs* _prefs;
+  NavStack* _nav;
+  char _buf[32];   // matches NodePrefs::node_name's declared size
+  TextFieldWidget _field;
+  ActionWidget _save;
+  ActionWidget _cancel;
+  Widget* _widgets[3];
+  FormScreen _form;
+};
+
+// Live contact list read straight from the_mesh (BaseChatMesh) each render --
+// no cached snapshot, so contacts that arrive via advert while this screen is
+// open just appear. Not a ListMenuScreen/MenuItem table because the item
+// count changes at runtime; MenuItem's target array is fixed at construction.
+class ContactListScreen : public UIScreen {
+public:
+  static const int VISIBLE_ROWS = 4;
+  static const int ROW_H = 12;
+
+  ContactListScreen(NavStack* nav, ContactDetailScreen* detail, mesh::RTCClock* rtc)
+    : _nav(nav), _detail(detail), _rtc(rtc) { }
+
+  int render(DisplayDriver& display) override {
+    int n = the_mesh.getNumContacts();
+
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print("Contacts");
+    display.drawRect(0, 11, display.width(), 1);
+
+    if (n == 0) {
+      display.setColor(DisplayDriver::LIGHT);
+      display.drawTextCentered(display.width() / 2, 30, "No contacts yet");
+      return 2000;
+    }
+
+    if (_sel >= n) _sel = n - 1;   // list can shrink between renders
+    scrollToSel();
 
     for (int vi = 0; vi < VISIBLE_ROWS; vi++) {
       int idx = _top + vi;
-      if (idx >= NUM_ITEMS) break;
+      if (idx >= n) break;
+      ContactInfo c;
+      the_mesh.getContactByIdx(idx, c);
       int y = 14 + vi * ROW_H;
-      if (idx == _sel) {   // selected row: inverted (dark text on light bar)
+      if (idx == _sel) {
         display.setColor(DisplayDriver::LIGHT);
         display.fillRect(0, y, display.width(), ROW_H);
         display.setColor(DisplayDriver::DARK);
       } else {
         display.setColor(DisplayDriver::LIGHT);
       }
+      char filtered_name[sizeof(c.name)];
+      display.translateUTF8ToBlocks(filtered_name, c.name, sizeof(filtered_name));
       display.setCursor(6, y + 2);
-      display.print(items[idx]);
+      display.print(filtered_name);
     }
 
-    // scroll indicators
     display.setColor(DisplayDriver::GREEN);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");
     }
-    if (_top + VISIBLE_ROWS < NUM_ITEMS) {
+    if (_top + VISIBLE_ROWS < n) {
       display.setCursor(display.width() - 8, 14 + (VISIBLE_ROWS - 1) * ROW_H + 2);
       display.print("v");
     }
-    return 5000;
+    return 2000;   // refresh periodically -- new adverts can add contacts while this is open
   }
 
   bool handleInput(char c) override {
-    if (c == KEY_UP) {
-      _sel = (_sel + NUM_ITEMS - 1) % NUM_ITEMS;
-      scrollToSel();
+    int n = the_mesh.getNumContacts();
+    if (c == KEY_UP && n > 0) {
+      _sel = (_sel + n - 1) % n;
       return true;
     }
-    if (c == KEY_DOWN) {
-      _sel = (_sel + 1) % NUM_ITEMS;
-      scrollToSel();
+    if (c == KEY_DOWN && n > 0) {
+      _sel = (_sel + 1) % n;
       return true;
     }
-    if (c == KEY_ENTER) {
-      switch (_sel) {
-        case 0:  _task->gotoHomePage(HomeScreen::HomePage::RECENT); break;     // Messages
-        case 3:  _task->gotoHomePage(HomeScreen::HomePage::ADVERT); break;     // Adverts
-        case 4:  _task->gotoHomePage(HomeScreen::HomePage::RADIO); break;      // Radio
-        case 5:  _task->gotoHomePage(HomeScreen::HomePage::BLUETOOTH); break;  // Bluetooth
-        case 9:  _task->gotoHomePage(HomeScreen::HomePage::FIRST); break;      // System -> status
-        case 11: _task->gotoHomePage(HomeScreen::HomePage::SHUTDOWN); break;   // Shutdown
-        default: _task->gotoDummyScreen(items[_sel]); break;
+    if (c == KEY_ENTER && n > 0) {
+      ContactInfo ci;
+      if (the_mesh.getContactByIdx(_sel, ci)) {
+        _detail->setContact(ci, _rtc);
+        _nav->push(_detail);
       }
       return true;
     }
-    return false;   // menu is the top level: Back does nothing here
+    if (c == KEY_CANCEL) return _nav->pop();
+    return false;
   }
+
+private:
+  void scrollToSel() {
+    if (_sel < _top) _top = _sel;
+    if (_sel >= _top + VISIBLE_ROWS) _top = _sel - (VISIBLE_ROWS - 1);
+  }
+
+  NavStack* _nav;
+  ContactDetailScreen* _detail;
+  mesh::RTCClock* _rtc;
+  int _sel = 0, _top = 0;
 };
 
 class MsgPreviewScreen : public UIScreen {
@@ -690,9 +882,41 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   splash = new SplashScreen(this);
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
-  menu = new MenuScreen(this);
   dummy = new DummyScreen(this);
+
+  contact_detail = new ContactDetailScreen(&_nav);
+  contact_list = new ContactListScreen(&_nav, (ContactDetailScreen*)contact_detail, &rtc_clock);
+  rename_node = new RenameNodeScreen(&_nav, node_prefs);
+  font_test = new FontTestScreen(this);   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
+
+  static MenuItem contacts_items[] = {
+    { "View all", contact_list },
+  };
+  contacts_menu = new ListMenuScreen(&_nav, "Contacts", contacts_items, 1);
+
+  static MenuItem root_items[] = {
+    { "Messages",     nullptr,       act_messages,     this },
+    { "Contacts",     nullptr,       nullptr,          nullptr },   // target filled in below (contacts_menu not known until now)
+    { "Channels",     nullptr,       act_channels,     this },
+    { "Adverts",      nullptr,       act_adverts,      this },
+    { "Radio",        nullptr,       act_radio,        this },
+    { "Bluetooth",    nullptr,       act_bluetooth,    this },
+    { "Time",         nullptr,       act_time,         this },
+    { "System",       nullptr,       act_system,       this },
+    { "Rename node",  nullptr,       act_rename_node,  this },
+    { "Tools",        nullptr,       act_tools,        this },
+    { "Shutdown",     nullptr,       act_shutdown,     this },
+  };
+  root_items[1].target = contacts_menu;
+  menu = new ListMenuScreen(&_nav, "Main menu", root_items, 11);
+
+  _nav.begin(this, &UITask::applyScreen, menu);
+
   setCurrScreen(splash);
+}
+
+void UITask::applyScreen(void* ctx, UIScreen* screen) {
+  ((UITask*)ctx)->setCurrScreen(screen);
 }
 
 void UITask::showAlert(const char* text, int duration_millis) {
@@ -792,6 +1016,15 @@ void UITask::gotoHomePage(uint8_t page) {
 void UITask::gotoDummyScreen(const char* title) {
   ((DummyScreen *) dummy)->setTitle(title);
   setCurrScreen(dummy);
+}
+
+void UITask::gotoRenameNode() {
+  ((RenameNodeScreen *) rename_node)->reload();   // always start from the current name, not a stale edit
+  _nav.push(rename_node);
+}
+
+void UITask::gotoFontTest() {   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
+  setCurrScreen(font_test);
 }
 
 /*
