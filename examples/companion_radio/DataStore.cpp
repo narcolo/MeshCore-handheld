@@ -62,6 +62,13 @@ void DataStore::begin() {
   #if defined(EXTRAFS) || defined(QSPIFLASH)
   migrateToSecondaryFS();
   #endif
+  #ifdef ENABLE_MESSAGE_HISTORY
+  // Message-history init must run after migrateToSecondaryFS() -- it's a
+  // brand-new store with no legacy data of its own to migrate, but it
+  // still shouldn't touch ExtraFS while migration might still be
+  // resolving contacts/channels/adv_blobs on the same filesystem.
+  ensureMessageStoreReady();
+  #endif
 #else
   // init 'blob store' support
   _fs->mkdir("/bl");
@@ -694,5 +701,458 @@ bool DataStore::deleteBlobByKey(const uint8_t key[], int key_len) {
   _fs->remove(path);
   
   return true; // return true even if file did not exist
+}
+#endif
+
+#ifdef ENABLE_MESSAGE_HISTORY
+// Durable per-source message history -- see MsgLog.h for the record
+// format/CRC32/encode-decode, and
+// plans/channels-and-message-history.md's Part B for the full design this
+// implements. Only ever defined for the NRF52_PLATFORM/STM32_PLATFORM
+// build (ENABLE_MESSAGE_HISTORY is only set for wio-tracker-l1-promicro
+// today), so this uses the same Adafruit_LittleFS-style API the rest of
+// this file's NRF52/STM32 branches already use, with no separate platform
+// #if needed here.
+
+#define MSG_LOG_FILENAME "/msg_log"
+#define MSG_LOG_RETRY_BACKOFF_MILLIS 30000UL
+
+// DataStore has no Dispatcher base (that's MyMesh's inheritance chain), so
+// it can't reuse Dispatcher::millisHasNowPassed()/futureMillis() directly
+// -- these are the same wrap-safe pattern, reimplemented locally (2's
+// complement subtraction handles millis() wraparound for any delta up to
+// half the 32-bit range, same reasoning as the original).
+static bool msgLogMillisHasNowPassed(uint32_t timestamp) {
+  return (int32_t)(millis() - timestamp) > 0;
+}
+static uint32_t msgLogFutureMillis(uint32_t millis_from_now) {
+  return millis() + millis_from_now;
+}
+
+static uint32_t msgLogSlotOffset(int slot) {
+  return MSG_LOG_HEADER_SIZE + (uint32_t)slot * MSG_LOG_RECORD_SIZE;
+}
+
+// Field-by-field, matching every other loadX()/saveX() in this file --
+// never a raw struct memcpy, since on-disk multi-byte fields are explicit
+// little-endian and struct padding is compiler/target-dependent.
+static bool msgLogWriteHeader(File& file) {
+  uint8_t hdr[MSG_LOG_HEADER_SIZE];
+  hdr[0] = (uint8_t)(MSG_LOG_MAGIC);
+  hdr[1] = (uint8_t)(MSG_LOG_MAGIC >> 8);
+  hdr[2] = (uint8_t)(MSG_LOG_MAGIC >> 16);
+  hdr[3] = (uint8_t)(MSG_LOG_MAGIC >> 24);
+  hdr[4] = MSG_LOG_FILE_VERSION;
+  hdr[5] = (uint8_t)(MSG_LOG_RECORD_SIZE);
+  hdr[6] = (uint8_t)(MSG_LOG_RECORD_SIZE >> 8);
+  hdr[7] = (uint8_t)(MSG_LOG_SLOT_COUNT);
+  hdr[8] = (uint8_t)(MSG_LOG_SLOT_COUNT >> 8);
+  if (!file.seek(0)) return false;
+  return file.write(hdr, MSG_LOG_HEADER_SIZE) == MSG_LOG_HEADER_SIZE;
+}
+
+// Returns false for any I/O failure (caller treats as transient) or a
+// structurally-wrong header (caller treats as confirmed-incompatible);
+// distinguished via the two out-parameters.
+static bool msgLogReadAndValidateHeader(FILESYSTEM* fs, bool& out_io_ok, bool& out_confirmed_incompatible) {
+  out_io_ok = false;
+  out_confirmed_incompatible = false;
+
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_READ);
+  if (!file) return false; // doesn't exist -- caller creates it, not a validation failure
+
+  uint8_t hdr[MSG_LOG_HEADER_SIZE];
+  int n = file.read(hdr, MSG_LOG_HEADER_SIZE);
+  if (n != MSG_LOG_HEADER_SIZE) {
+    file.close();
+    out_io_ok = true;
+    out_confirmed_incompatible = true; // short file -- structurally wrong, not a transient read glitch
+    return false;
+  }
+
+  uint32_t magic = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+  uint8_t file_format_version = hdr[4];
+  uint16_t record_size = (uint16_t)hdr[5] | ((uint16_t)hdr[6] << 8);
+  uint16_t slot_count = (uint16_t)hdr[7] | ((uint16_t)hdr[8] << 8);
+
+  out_io_ok = true;
+  if (magic != MSG_LOG_MAGIC || file_format_version != MSG_LOG_FILE_VERSION ||
+      record_size != MSG_LOG_RECORD_SIZE || slot_count != MSG_LOG_SLOT_COUNT) {
+    file.close();
+    out_confirmed_incompatible = true;
+    return false;
+  }
+
+  // also confirm total file size -- a truncated file with an otherwise
+  // fine-looking header is still structurally wrong, not just "some slots
+  // happen to read as empty."
+  uint32_t expected_size = MSG_LOG_HEADER_SIZE + (uint32_t)MSG_LOG_SLOT_COUNT * MSG_LOG_RECORD_SIZE;
+  uint32_t actual_size = file.size();
+  file.close();
+  if (actual_size != expected_size) {
+    out_confirmed_incompatible = true;
+    return false;
+  }
+  return true;
+}
+
+bool DataStore::msgLogCreateFile() {
+  FILESYSTEM* fs = _getContactsChannelsFS();
+
+  // Step 1: create/truncate.
+  File file = openWrite(fs, MSG_LOG_FILENAME);
+  if (!file) return false;
+
+  // Step 2: 9 zero placeholder bytes (reads as "invalid magic" to anything
+  // that looks before step 5 completes).
+  uint8_t zero_hdr[MSG_LOG_HEADER_SIZE];
+  memset(zero_hdr, 0, sizeof(zero_hdr));
+  if (file.write(zero_hdr, MSG_LOG_HEADER_SIZE) != MSG_LOG_HEADER_SIZE) {
+    file.close();
+    return false;
+  }
+
+  // Step 3: append slot_count*record_size zero bytes (preallocated slots),
+  // in chunks rather than one giant buffer.
+  uint8_t zero_chunk[MSG_LOG_RECORD_SIZE];
+  memset(zero_chunk, 0, sizeof(zero_chunk));
+  for (int i = 0; i < MSG_LOG_SLOT_COUNT; i++) {
+    if (file.write(zero_chunk, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) {
+      file.close();
+      return false;
+    }
+  }
+
+  // Step 4.
+  file.flush();
+
+  // Step 5: seek to 0, write the real header, flush, close.
+  bool ok = msgLogWriteHeader(file);
+  file.flush();
+  file.close();
+  return ok;
+}
+
+bool DataStore::msgLogScanMaxRecordId() {
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_READ);
+  if (!file) return false;
+
+  uint64_t max_id = 0;
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  for (int slot = 0; slot < MSG_LOG_SLOT_COUNT; slot++) {
+    if (!file.seek(msgLogSlotOffset(slot))) { file.close(); return false; }
+    if (file.read(buf, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) { file.close(); return false; }
+    MsgLogRecord rec;
+    if (decodeMsgLogRecord(buf, rec) && rec.record_id > max_id) max_id = rec.record_id;
+  }
+  file.close();
+  _msgLogNextId = max_id + 1; // fresh device (no valid records) starts at 1
+  return true;
+}
+
+bool DataStore::ensureMessageStoreReady() {
+  if (_msgLogState == MsgLogState::READY) return true;
+  if (_msgLogState == MsgLogState::UNAVAILABLE) {
+    if (!msgLogMillisHasNowPassed(_msgLogRetryAfterMillis)) return false;
+    // fall through and retry
+  }
+
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  bool io_ok, confirmed_incompatible;
+  bool header_ok = false;
+
+  if (!fs->exists(MSG_LOG_FILENAME)) {
+    header_ok = msgLogCreateFile();
+    io_ok = header_ok; // creation failure here is treated as transient (retry later), not confirmed-incompatible
+  } else {
+    header_ok = msgLogReadAndValidateHeader(fs, io_ok, confirmed_incompatible);
+    if (!header_ok && io_ok && confirmed_incompatible) {
+      // Confirmed structurally wrong (not a transient read failure) --
+      // reinitialize. Acceptable data loss, matching adv_blobs'
+      // checkAdvBlobFile()-style precedent for this store.
+      header_ok = msgLogCreateFile();
+    }
+  }
+
+  if (!header_ok) {
+    _msgLogState = MsgLogState::UNAVAILABLE;
+    _msgLogRetryAfterMillis = msgLogFutureMillis(MSG_LOG_RETRY_BACKOFF_MILLIS);
+    return false;
+  }
+
+  if (!msgLogScanMaxRecordId()) {
+    _msgLogState = MsgLogState::UNAVAILABLE;
+    _msgLogRetryAfterMillis = msgLogFutureMillis(MSG_LOG_RETRY_BACKOFF_MILLIS);
+    return false;
+  }
+
+  _msgLogState = MsgLogState::READY;
+  return true;
+}
+
+bool DataStore::msgLogWriteRecordAtSlot(int slot, uint8_t version, const MsgLogRecord& rec) {
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_WRITE);
+  if (!file) return false;
+
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  encodeMsgLogRecord(buf, version, rec);
+  uint32_t offset = msgLogSlotOffset(slot);
+
+  // Phase 1: invalidate (version=0) first -- matters for overwrite/eviction,
+  // not just fresh slots, since a slot being evicted already holds a
+  // structurally-valid older record.
+  uint8_t zero = 0;
+  bool ok = file.seek(offset) && (file.write(&zero, 1) == 1);
+  file.flush();
+
+  // Phase 2: everything else (bytes [1, RECORD_SIZE) of the encoded buffer).
+  if (ok) {
+    ok = file.seek(offset + 1) && (file.write(&buf[1], MSG_LOG_RECORD_SIZE - 1) == (size_t)(MSG_LOG_RECORD_SIZE - 1));
+    file.flush();
+  }
+
+  // Phase 3: commit -- write the real version byte last.
+  if (ok) {
+    ok = file.seek(offset) && (file.write(&buf[0], 1) == 1);
+    file.flush();
+  }
+
+  file.close();
+  return ok;
+}
+
+bool DataStore::msgLogReadRecordAtSlot(int slot, MsgLogRecord& out) {
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_READ);
+  if (!file) return false;
+
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  bool ok = file.seek(msgLogSlotOffset(slot)) && (file.read(buf, MSG_LOG_RECORD_SIZE) == MSG_LOG_RECORD_SIZE);
+  file.close();
+  if (!ok) return false;
+
+  return decodeMsgLogRecord(buf, out);
+}
+
+bool DataStore::msgLogScanForAppend(const MsgLogKey& key, MsgLogScanResult& out) {
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_READ);
+  if (!file) return false;
+
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  for (int slot = 0; slot < MSG_LOG_SLOT_COUNT; slot++) {
+    if (!file.seek(msgLogSlotOffset(slot))) { file.close(); return false; }
+    if (file.read(buf, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) { file.close(); return false; }
+
+    MsgLogRecord rec;
+    if (!decodeMsgLogRecord(buf, rec)) {
+      if (out.empty_slot < 0) out.empty_slot = slot;
+      continue;
+    }
+
+    bool is_cli = (rec.txt_type == TXT_TYPE_CLI_DATA);
+    bool is_pending = (rec.flags & MSG_LOG_FLAG_PENDING_SYNC) != 0;
+    bool same_key = msgLogKeyEquals(rec.key, key);
+
+    if (!is_cli && same_key) {
+      out.per_source_visible_count++;
+      if (!is_pending && (out.per_source_cleared_slot < 0 || rec.record_id < out.per_source_cleared_id)) {
+        out.per_source_cleared_slot = slot;
+        out.per_source_cleared_id = rec.record_id;
+      }
+      if (out.per_source_any_slot < 0 || rec.record_id < out.per_source_any_id) {
+        out.per_source_any_slot = slot;
+        out.per_source_any_id = rec.record_id;
+      }
+    }
+
+    if (is_cli) {
+      if (!is_pending) {
+        if (out.global_cleared_cli_slot < 0 || rec.record_id < out.global_cleared_cli_id) {
+          out.global_cleared_cli_slot = slot;
+          out.global_cleared_cli_id = rec.record_id;
+        }
+      } else {
+        if (out.global_pending_cli_slot < 0 || rec.record_id < out.global_pending_cli_id) {
+          out.global_pending_cli_slot = slot;
+          out.global_pending_cli_id = rec.record_id;
+        }
+      }
+    } else {
+      if (!is_pending) {
+        if (out.global_cleared_visible_slot < 0 || rec.record_id < out.global_cleared_visible_id) {
+          out.global_cleared_visible_slot = slot;
+          out.global_cleared_visible_id = rec.record_id;
+        }
+      } else {
+        if (out.global_pending_visible_slot < 0 || rec.record_id < out.global_pending_visible_id) {
+          out.global_pending_visible_slot = slot;
+          out.global_pending_visible_id = rec.record_id;
+        }
+      }
+    }
+  }
+  file.close();
+  return true;
+}
+
+bool DataStore::appendMessage(const MsgLogKey& key, uint32_t timestamp, uint8_t path_len,
+                               uint8_t txt_type, int8_t snr, const uint8_t* extra, uint8_t extra_len,
+                               const char* origin, const char* text, uint8_t text_len,
+                               uint64_t& out_record_id) {
+  out_record_id = 0;
+  if (!ensureMessageStoreReady()) return false;
+
+  MsgLogScanResult scan;
+  if (!msgLogScanForAppend(key, scan)) {
+    _msgLogState = MsgLogState::UNAVAILABLE;
+    _msgLogRetryAfterMillis = msgLogFutureMillis(MSG_LOG_RETRY_BACKOFF_MILLIS);
+    return false;
+  }
+
+  bool is_cli = (txt_type == TXT_TYPE_CLI_DATA);
+  int target_slot = -1;
+
+  // Mechanism 1: per-source visible cap -- takes priority over "is there a
+  // free slot," so no single source can starve every other source's
+  // share just because the file overall isn't full yet.
+  if (!is_cli && scan.per_source_visible_count >= MSG_LOG_PER_SOURCE_CAP) {
+    target_slot = (scan.per_source_cleared_slot >= 0) ? scan.per_source_cleared_slot : scan.per_source_any_slot;
+  }
+
+  // Otherwise: a genuinely empty slot.
+  if (target_slot < 0 && scan.empty_slot >= 0) {
+    target_slot = scan.empty_slot;
+  }
+
+  // Mechanism 2: global slot-pressure eviction, strict order, only once
+  // neither of the above applied.
+  if (target_slot < 0) {
+    if (scan.global_cleared_cli_slot >= 0) target_slot = scan.global_cleared_cli_slot;
+    else if (scan.global_pending_cli_slot >= 0) target_slot = scan.global_pending_cli_slot;
+    else if (scan.global_cleared_visible_slot >= 0) target_slot = scan.global_cleared_visible_slot;
+    else if (scan.global_pending_visible_slot >= 0) target_slot = scan.global_pending_visible_slot;
+  }
+
+  if (target_slot < 0) return false; // shouldn't happen -- file has SLOT_COUNT slots and we just scanned all of them
+
+  // record_id is consumed unconditionally, even if the write below then
+  // fails -- a failed append just leaves this id unassociated with any
+  // record; the next successful append gets a strictly higher one.
+  uint64_t record_id = _msgLogNextId++;
+
+  MsgLogRecord rec;
+  memset(&rec, 0, sizeof(rec));
+  rec.record_id = record_id;
+  rec.key = key;
+  rec.timestamp = timestamp;
+  rec.path_len = path_len;
+  rec.txt_type = txt_type;
+  rec.snr = snr;
+  rec.extra_len = extra_len;
+  if (extra_len > 0 && extra != nullptr) memcpy(rec.extra, extra, extra_len < MSG_LOG_EXTRA_LEN ? extra_len : MSG_LOG_EXTRA_LEN);
+  StrHelper::strncpy(rec.origin, origin, sizeof(rec.origin));
+  rec.origin_len = (uint8_t)strnlen(rec.origin, MSG_LOG_ORIGIN_LEN);
+  uint8_t clamped_text_len = text_len > MSG_LOG_TEXT_LEN ? MSG_LOG_TEXT_LEN : text_len;
+  memcpy(rec.text, text, clamped_text_len);
+  rec.text_len = clamped_text_len;
+  rec.flags = MSG_LOG_FLAG_PENDING_SYNC;
+
+  if (!msgLogWriteRecordAtSlot(target_slot, /*version=*/1, rec)) {
+    return false; // record_id still consumed, per the design above
+  }
+
+  out_record_id = record_id;
+  return true;
+}
+
+bool DataStore::getVisibleMessagePage(const MsgLogKey& key, int start, MsgLogRecord out[],
+                                       int max_out, int& out_filled, int& out_total_visible) {
+  out_filled = 0;
+  out_total_visible = 0;
+  if (!ensureMessageStoreReady()) return false;
+  if (start < 0 || max_out < 0) return false;
+
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_READ);
+  if (!file) {
+    _msgLogState = MsgLogState::UNAVAILABLE;
+    _msgLogRetryAfterMillis = msgLogFutureMillis(MSG_LOG_RETRY_BACKOFF_MILLIS);
+    return false;
+  }
+
+  // Collect every visible (non-CLI) record for this key from one snapshot
+  // pass, then sort by record_id descending -- MSG_LOG_SLOT_COUNT is small
+  // (tens, not thousands), so an insertion-sorted fixed array here is
+  // simpler and cheap enough rather than a second file pass.
+  // static, not stack-local: sizeof(MsgLogRecord)*MSG_LOG_SLOT_COUNT is
+  // ~6 KiB, too large to risk on an embedded task stack (this codebase's
+  // own convention for sizeable scratch buffers -- see out_frame/cmd_frame
+  // in MyMesh -- is static/member storage, not stack locals). Safe as
+  // `static` specifically because this is a leaf, non-reentrant call in
+  // single-threaded firmware, not because of any thread-safety guarantee.
+  static MsgLogRecord matches[MSG_LOG_SLOT_COUNT];
+  int n = 0;
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  for (int slot = 0; slot < MSG_LOG_SLOT_COUNT; slot++) {
+    if (!file.seek(msgLogSlotOffset(slot))) { file.close(); return false; }
+    if (file.read(buf, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) { file.close(); return false; }
+    MsgLogRecord rec;
+    if (!decodeMsgLogRecord(buf, rec)) continue;
+    if (rec.txt_type == TXT_TYPE_CLI_DATA) continue;
+    if (!msgLogKeyEquals(rec.key, key)) continue;
+
+    // insertion sort, descending by record_id
+    int pos = n;
+    while (pos > 0 && matches[pos - 1].record_id < rec.record_id) {
+      matches[pos] = matches[pos - 1];
+      pos--;
+    }
+    matches[pos] = rec;
+    n++;
+  }
+  file.close();
+
+  out_total_visible = n;
+  if (start >= n) { out_filled = 0; return true; } // scrolled past the end -- not an error
+
+  int filled = 0;
+  for (int i = start; i < n && filled < max_out; i++, filled++) {
+    out[filled] = matches[i];
+  }
+  out_filled = filled;
+  return true;
+}
+
+bool DataStore::clearPendingSync(uint64_t record_id) {
+  if (!ensureMessageStoreReady()) return false;
+
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_WRITE);
+  if (!file) return false;
+
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  for (int slot = 0; slot < MSG_LOG_SLOT_COUNT; slot++) {
+    if (!file.seek(msgLogSlotOffset(slot))) { file.close(); return false; }
+    if (file.read(buf, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) { file.close(); return false; }
+    MsgLogRecord rec;
+    if (!decodeMsgLogRecord(buf, rec)) continue;
+    if (rec.record_id != record_id) continue;
+
+    // Re-verify record_id still matches right before mutating (defense in
+    // depth against acting on a slot that got evicted/reused between the
+    // scan above and this write -- both happen inside this same function
+    // call, on the single open file handle, so this is a redundant-but-cheap
+    // safety check, not a real race in this single-threaded firmware).
+    uint8_t flags = rec.flags & (uint8_t)~MSG_LOG_FLAG_PENDING_SYNC;
+    bool ok = file.seek(msgLogSlotOffset(slot) + 5 /* OFF_FLAGS, see MsgLog.cpp */) && (file.write(&flags, 1) == 1);
+    file.flush();
+    file.close();
+    return ok;
+  }
+  file.close();
+  return true; // record_id not found -- no-op, not an error
 }
 #endif

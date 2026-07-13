@@ -440,6 +440,29 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
   memcpy(&out_frame[i], from.id.pub_key, 6);
   i += 6; // just 6-byte prefix
   uint8_t path_len = out_frame[i++] = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+
+#ifdef ENABLE_MESSAGE_HISTORY
+  {
+    // CLI data is stored in the same uniform record/key scheme as
+    // ordinary contact messages -- filtered out only inside
+    // getVisibleMessagePage(), not at the write path, so it isn't a
+    // second store with its own drift risk.
+    //
+    // Uses this device's own receive-time, not the sender-embedded
+    // 'sender_timestamp' -- same reasoning as onChannelMessageRecv():
+    // this handheld's RTC may never be time-synced (no GPS), so an age
+    // computed against a remote clock can go negative/nonsensical the
+    // moment the two clocks disagree.
+    uint64_t record_id; // currently unused beyond persistence -- Part C
+                        // wires this into BLE pending-sync tracking.
+    uint8_t text_len = (uint8_t)strlen(text);
+    if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
+    _store->appendMessage(makeContactMsgLogKey(from), getRTCClock()->getCurrentTime(), path_len, txt_type,
+                           (int8_t)(pkt->getSNR() * 4), extra, (uint8_t)extra_len,
+                           from.name, text, text_len, record_id);
+  }
+#endif
+
   out_frame[i++] = txt_type;
   memcpy(&out_frame[i], &sender_timestamp, 4);
   i += 4;
@@ -555,14 +578,33 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   out_frame[i++] = channel_idx;
   uint8_t path_len = out_frame[i++] = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
 
-  // Use this device's own receive-time, not the sender-embedded 'timestamp'
-  // (decoded straight from the packet payload in BaseChatMesh::
-  // onGroupDataRecv() -- the sender's clock, not ours). Displaying an age
-  // computed against a remote clock breaks the moment the two clocks
-  // disagree (e.g. this handheld's RTC never got time-synced, since this
-  // build has no GPS) -- matches MsgPreviewScreen::addPreview()'s existing
-  // convention of stamping local receipt time for the same reason.
-  logChannelMessage(channel_idx, path_len, getRTCClock()->getCurrentTime(), text);
+  ChannelDetails channel_details;
+  bool has_channel_details = getChannel(channel_idx, channel_details);
+
+#ifdef ENABLE_MESSAGE_HISTORY
+  if (has_channel_details) {
+    // Use this device's own receive-time, not the sender-embedded
+    // 'timestamp' (decoded straight from the packet payload in
+    // BaseChatMesh::onGroupDataRecv() -- the sender's clock, not ours).
+    // Persisting an age computed against a remote clock breaks the moment
+    // the two clocks disagree (e.g. this handheld's RTC never got
+    // time-synced, since this build has no GPS) -- matches
+    // MsgPreviewScreen::addPreview()'s existing convention of stamping
+    // local receipt time for the same reason.
+    uint64_t record_id; // currently unused beyond persistence -- Part C
+                        // wires this into BLE pending-sync tracking, not
+                        // done here.
+    uint8_t text_len = (uint8_t)strlen(text);
+    if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
+    _store->appendMessage(makeChannelMsgLogKey(channel_details), getRTCClock()->getCurrentTime(),
+                           path_len, TXT_TYPE_PLAIN, (int8_t)(pkt->getSNR() * 4), nullptr, 0,
+                           channel_details.name, text, text_len, record_id);
+    // appendMessage() failing (store full/corrupt/unavailable) is not
+    // reported here -- live delivery must never depend on flash
+    // succeeding; the rest of this function proceeds identically either
+    // way.
+  }
+#endif
 
   out_frame[i++] = TXT_TYPE_PLAIN;
   memcpy(&out_frame[i], &timestamp, 4);
@@ -585,12 +627,7 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
 #endif
   }
 #ifdef DISPLAY_CLASS
-  // Get the channel name from the channel index
-  const char *channel_name = "Unknown";
-  ChannelDetails channel_details;
-  if (getChannel(channel_idx, channel_details)) {
-    channel_name = channel_details.name;
-  }
+  const char *channel_name = has_channel_details ? channel_details.name : "Unknown";
   if (_ui) _ui->newMsg(path_len, channel_name, text, offline_queue_len);
 #endif
 }

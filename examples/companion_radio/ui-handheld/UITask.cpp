@@ -733,20 +733,22 @@ private:
   int _sel = 0, _top = 0;
 };
 
-// Shows the messages logged for one channel (MyMesh::getChannelMessage()/
-// countChannelMessages() -- an in-RAM-only recent-activity ring, not the
-// durable flash-backed history the full plan still calls for). Replaces
-// the previous read-only "channel info" screen entirely -- what you get
-// after selecting a channel is now its message history, not static
-// name/secret/hash details. setChannel() sets which channel to show and
+// Shows the messages durably logged for one channel
+// (MyMesh::getVisibleMessagePage(), backed by DataStore's flash-persisted
+// message-history store -- see plans/channels-and-message-history.md
+// Part B). Replaces the previous read-only "channel info" screen
+// entirely -- what you get after selecting a channel is now its message
+// history, not static name/secret/hash details. setChannel() sets which
+// channel to show (by its MsgLogKey, sha256(channel.secret) -- NOT the
+// slot index, since history is keyed by channel identity, not slot) and
 // resets scroll position to newest; called every time before this screen
 // is pushed (mirrors RenameNodeScreen's reload() convention).
 class ChannelMessagesScreen : public UIScreen {
 public:
-  explicit ChannelMessagesScreen(NavStack* nav) : _nav(nav) { }
+  explicit ChannelMessagesScreen(NavStack* nav) : _nav(nav) { memset(&_key, 0, sizeof(_key)); }
 
-  void setChannel(uint8_t channel_idx, const char* channel_name) {
-    _channel_idx = channel_idx;
+  void setChannel(const MsgLogKey& key, const char* channel_name) {
+    _key = key;
     display.translateUTF8ToBlocks(_title, channel_name, sizeof(_title));
     _pos = 0; // 0 = newest
   }
@@ -758,9 +760,9 @@ public:
     display.print(_title);
     display.drawRect(0, 11, display.width(), 1);
 
-    int total = the_mesh.countChannelMessages(_channel_idx);
-    ChannelMsgEntry msg;
-    if (total == 0 || !the_mesh.getChannelMessage(_channel_idx, _pos, msg)) {
+    MsgLogRecord msg;
+    int filled = 0, total = 0;
+    if (!the_mesh.getVisibleMessagePage(_key, _pos, &msg, 1, filled, total) || filled == 0) {
       display.setColor(DisplayDriver::LIGHT);
       display.drawTextCentered(display.width() / 2, 30, T(Str::NO_MESSAGES_YET));
       return 2000;
@@ -782,26 +784,44 @@ public:
     display.setColor(DisplayDriver::GREEN);
     display.print(timebuf);
 
+    // msg.text is NOT guaranteed null-terminated beyond msg.text_len (see
+    // MsgLog.h) -- copy exactly text_len bytes into a scratch buffer with
+    // an explicit terminator before it ever reaches translateUTF8ToBlocks(),
+    // which scans for NUL with a lookahead read.
+    char text_scratch[MSG_LOG_TEXT_LEN + 1];
+    uint8_t text_len = msg.text_len > MSG_LOG_TEXT_LEN ? MSG_LOG_TEXT_LEN : msg.text_len;
+    memcpy(text_scratch, msg.text, text_len);
+    text_scratch[text_len] = 0;
+
     display.setCursor(0, 25);
     display.setColor(DisplayDriver::LIGHT);
-    char filtered_msg[sizeof(msg.text)];
-    display.translateUTF8ToBlocks(filtered_msg, msg.text, sizeof(filtered_msg));
+    char filtered_msg[sizeof(text_scratch)];
+    display.translateUTF8ToBlocks(filtered_msg, text_scratch, sizeof(filtered_msg));
     display.printWordWrap(filtered_msg, display.width());
 
     return 2000;
   }
 
   bool handleInput(char c) override {
-    int total = the_mesh.countChannelMessages(_channel_idx);
-    if (c == KEY_UP && _pos > 0) { _pos--; return true; }           // newer
-    if (c == KEY_DOWN && _pos < total - 1) { _pos++; return true; } // older
+    if (c == KEY_UP && _pos > 0) { _pos--; return true; }  // newer
+    if (c == KEY_DOWN) {
+      // Query total_visible cheaply (max_out=0 -- no buffer touched) just
+      // to bound the scroll; getVisibleMessagePage() always does a full
+      // scan anyway (MSG_LOG_SLOT_COUNT is small), so this isn't a second
+      // real cost on top of render()'s own call.
+      MsgLogRecord unused;
+      int filled = 0, total = 0;
+      the_mesh.getVisibleMessagePage(_key, 0, &unused, 0, filled, total);
+      if (_pos < total - 1) { _pos++; return true; } // older
+      return true;
+    }
     if (c == KEY_CANCEL) return _nav->pop();
     return false;
   }
 
 private:
   NavStack* _nav;
-  uint8_t _channel_idx = 0;
+  MsgLogKey _key;
   int _pos = 0;
   char _title[32];
 };
@@ -889,7 +909,7 @@ public:
       }
       ChannelDetails ch;
       if (the_mesh.getChannel(_slots[_sel], ch)) {  // _slots[_sel] is the physical slot, not _sel itself
-        _messages->setChannel(_slots[_sel], ch.name);
+        _messages->setChannel(MyMesh::makeChannelMsgLogKey(ch), ch.name);
         _nav->push(_messages);
       }
       return true;

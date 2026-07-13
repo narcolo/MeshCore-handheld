@@ -4,6 +4,9 @@
 #include <helpers/ContactInfo.h>
 #include <helpers/ChannelDetails.h>
 #include "NodePrefs.h"
+#ifdef ENABLE_MESSAGE_HISTORY
+#include "MsgLog.h"
+#endif
 
 class DataStoreHost {
 public:
@@ -22,6 +25,46 @@ class DataStore {
   void loadPrefsInt(const char *filename, NodePrefs& prefs, double& node_lat, double& node_lon);
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   void checkAdvBlobFile();
+#endif
+
+#ifdef ENABLE_MESSAGE_HISTORY
+  // Message-history store state -- see plans/channels-and-message-history.md
+  // Part B. UNINITIALIZED until begin() (or a lazy retry) runs the
+  // header-check/create/max-id-scan sequence; READY once that succeeds;
+  // UNAVAILABLE if the filesystem itself is inaccessible (not merely one
+  // bad record) -- distinct from a confirmed-corrupt file, which
+  // reinitializes instead of going UNAVAILABLE.
+  enum class MsgLogState { UNINITIALIZED, READY, UNAVAILABLE };
+  MsgLogState _msgLogState = MsgLogState::UNINITIALIZED;
+  uint64_t _msgLogNextId = 1;
+  uint32_t _msgLogRetryAfterMillis = 0;
+
+  bool ensureMessageStoreReady();
+  bool msgLogCreateFile();
+  bool msgLogScanMaxRecordId();
+  // Scans the whole file once, returning the first empty slot (if any) and
+  // the eviction-candidate slots the two-mechanism policy needs -- see
+  // appendMessage()'s implementation for how these are combined. Returns
+  // false only on a read failure (store already known bad going in).
+  struct MsgLogScanResult {
+    int empty_slot = -1;
+    int per_source_cleared_slot = -1;   // smallest record_id, cleared, this key, visible
+    uint64_t per_source_cleared_id = 0;
+    int per_source_any_slot = -1;       // smallest record_id, any pending state, this key, visible
+    uint64_t per_source_any_id = 0;
+    int per_source_visible_count = 0;
+    int global_cleared_cli_slot = -1;
+    uint64_t global_cleared_cli_id = 0;
+    int global_pending_cli_slot = -1;
+    uint64_t global_pending_cli_id = 0;
+    int global_cleared_visible_slot = -1;
+    uint64_t global_cleared_visible_id = 0;
+    int global_pending_visible_slot = -1;
+    uint64_t global_pending_visible_id = 0;
+  };
+  bool msgLogScanForAppend(const MsgLogKey& key, MsgLogScanResult& out);
+  bool msgLogWriteRecordAtSlot(int slot, uint8_t version, const MsgLogRecord& rec);
+  bool msgLogReadRecordAtSlot(int slot, MsgLogRecord& out);
 #endif
 
 public:
@@ -49,6 +92,36 @@ public:
   bool removeFile(FILESYSTEM* fs, const char* filename);
   uint32_t getStorageUsedKb() const;
   uint32_t getStorageTotalKb() const;
+
+#ifdef ENABLE_MESSAGE_HISTORY
+  // Persists one received message (contact direct or channel) -- never
+  // sent messages, see MsgLog.h. Assigns a fresh monotonic record_id
+  // (consumed even if the write itself then fails -- a failed append
+  // simply leaves that id unassociated with any record) and returns it via
+  // out_record_id; callers must proceed with a 0 sentinel id if this
+  // returns false, exactly as if persistence didn't exist -- live message
+  // delivery must never depend on flash succeeding.
+  bool appendMessage(const MsgLogKey& key, uint32_t timestamp, uint8_t path_len,
+                      uint8_t txt_type, int8_t snr, const uint8_t* extra, uint8_t extra_len,
+                      const char* origin, const char* text, uint8_t text_len,
+                      uint64_t& out_record_id);
+
+  // One scan, returns both the requested page AND the total visible count
+  // from the same snapshot. Ordered by record_id descending (receive
+  // order) -- never timestamp. Excludes TXT_TYPE_CLI_DATA. Includes
+  // records regardless of PENDING_SYNC (pending is delivery status, not
+  // visibility). start >= out_total_visible is not an error -- returns
+  // true with out_filled=0 and the current out_total_visible so the
+  // caller can re-clamp and re-issue.
+  bool getVisibleMessagePage(const MsgLogKey& key, int start, MsgLogRecord out[],
+                              int max_out, int& out_filled, int& out_total_visible);
+
+  // Marks one record's PENDING_SYNC flag clear (Part C). A single-byte
+  // rewrite against an already-committed record -- never touches the
+  // 3-phase write or recomputes crc32 (flags isn't crc-covered). True
+  // (no-op) if record_id isn't found.
+  bool clearPendingSync(uint64_t record_id);
+#endif
 
 private:
   FILESYSTEM* _getContactsChannelsFS() const { if (_fsExtra) return _fsExtra; return _fs;};

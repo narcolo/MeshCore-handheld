@@ -84,22 +84,6 @@ struct AdvertPath {
   uint8_t path[MAX_PATH_SIZE];
 };
 
-// In-RAM-only recent-activity log for channel messages, so an on-device UI
-// can browse "what's been said on this channel" instead of only a single
-// transient notification. NOT persisted to flash (that's the much larger
-// durable message-history store this is deliberately not building yet) --
-// a reboot, or just enough channel traffic to wrap the ring, loses older
-// entries. Sized as a single shared ring across all channels (not one
-// buffer per channel slot) to keep the RAM cost fixed regardless of how
-// many of MAX_GROUP_CHANNELS are populated.
-#define MAX_CHANNEL_MSG_LOG   32
-struct ChannelMsgEntry {
-  uint8_t channel_idx;
-  uint8_t path_len;
-  uint32_t timestamp;
-  char text[80];
-};
-
 class MyMesh : public BaseChatMesh, public DataStoreHost {
 public:
   MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store, AbstractUITask* ui=NULL);
@@ -200,44 +184,34 @@ public:
     return SetChannelResult::SAVE_FAILED;
   }
 
-  // Appends to the shared channel-message ring log (see ChannelMsgEntry's
-  // comment above). Called from onChannelMessageRecv() once channel_idx is
-  // already known there.
-  void logChannelMessage(uint8_t channel_idx, uint8_t path_len, uint32_t timestamp, const char* text) {
-    _channel_msg_log_head = (_channel_msg_log_head + 1) % MAX_CHANNEL_MSG_LOG;
-    if (_channel_msg_log_count < MAX_CHANNEL_MSG_LOG) _channel_msg_log_count++;
-    ChannelMsgEntry* e = &_channel_msg_log[_channel_msg_log_head];
-    e->channel_idx = channel_idx;
-    e->path_len = path_len;
-    e->timestamp = timestamp;
-    StrHelper::strncpy(e->text, text, sizeof(e->text));
+#ifdef ENABLE_MESSAGE_HISTORY
+  // Facade helpers so UI code never hand-constructs a MsgLogKey's
+  // type/raw-vs-digest distinction itself (plans/channels-and-message
+  // -history.md's key scheme): contact keys are the raw pub_key (not
+  // secret -- a public key isn't secret); channel keys are
+  // sha256(channel.secret) -- the digest, not the raw secret, so the
+  // message-history file never duplicates real channel key material
+  // that's already durably stored in /channels2.
+  static MsgLogKey makeContactMsgLogKey(const ContactInfo& c) {
+    MsgLogKey key;
+    key.type = MSG_LOG_TYPE_CONTACT;
+    memcpy(key.id, c.id.pub_key, sizeof(key.id));
+    return key;
+  }
+  static MsgLogKey makeChannelMsgLogKey(const ChannelDetails& ch) {
+    MsgLogKey key;
+    key.type = MSG_LOG_TYPE_CHANNEL;
+    mesh::Utils::sha256(key.id, sizeof(key.id), ch.channel.secret, sizeof(ch.channel.secret));
+    return key;
   }
 
-  // Fills 'out' with the n-th newest (n=0 is most recent) logged message for
-  // this channel_idx. Returns false once n runs past however many are
-  // actually stored for this channel (ring wraparound may have evicted
-  // older ones, or this channel simply hasn't received n+1 messages yet).
-  bool getChannelMessage(uint8_t channel_idx, int n, ChannelMsgEntry& out) const {
-    int seen = 0;
-    for (int i = 0; i < _channel_msg_log_count; i++) {
-      int idx = (_channel_msg_log_head - i + MAX_CHANNEL_MSG_LOG) % MAX_CHANNEL_MSG_LOG;
-      const ChannelMsgEntry* e = &_channel_msg_log[idx];
-      if (e->channel_idx != channel_idx) continue;
-      if (seen == n) { out = *e; return true; }
-      seen++;
-    }
-    return false;
+  // Thin facade over DataStore's message-history API -- UITask holds no
+  // DataStore* (Part D of the plan).
+  bool getVisibleMessagePage(const MsgLogKey& key, int start, MsgLogRecord out[],
+                              int max_out, int& out_filled, int& out_total_visible) {
+    return _store->getVisibleMessagePage(key, start, out, max_out, out_filled, out_total_visible);
   }
-
-  // How many currently-logged messages belong to this channel_idx (bounded
-  // by MAX_CHANNEL_MSG_LOG overall, not per-channel).
-  int countChannelMessages(uint8_t channel_idx) const {
-    int n = 0;
-    for (int i = 0; i < _channel_msg_log_count; i++) {
-      if (_channel_msg_log[i].channel_idx == channel_idx) n++;
-    }
-    return n;
-  }
+#endif
 
 #if ENV_INCLUDE_GPS == 1
   void applyGpsPrefs() {
@@ -278,9 +252,6 @@ private:
 
   DataStore* _store;
   NodePrefs _prefs;
-  ChannelMsgEntry _channel_msg_log[MAX_CHANNEL_MSG_LOG];
-  int _channel_msg_log_head = -1;
-  int _channel_msg_log_count = 0;
   uint32_t pending_login;
   uint32_t pending_status;
   uint32_t pending_telemetry, pending_discovery;   // pending _TELEMETRY_REQ
