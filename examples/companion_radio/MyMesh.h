@@ -242,8 +242,8 @@ public:
     char prefixed[MSG_LOG_TEXT_LEN + 1];
     snprintf(prefixed, sizeof(prefixed), "%s: %s", _prefs.node_name, text);
 
-    uint64_t record_id; // currently unused beyond persistence -- Part C
-                        // wires this into BLE pending-sync tracking.
+    uint64_t record_id = 0; // appendMessage()'s out-param; queueChannelMessageForAppSync()
+                            // doesn't need it -- see that declaration's comment.
     uint8_t text_len = (uint8_t)strlen(prefixed);
     if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
     _store->appendMessage(makeChannelMsgLogKey(ch), timestamp, /*path_len=*/0xFF, TXT_TYPE_PLAIN,
@@ -269,8 +269,8 @@ public:
     int result = sendMessage(recipient, timestamp, /*attempt=*/0, text, expected_ack, est_timeout);
     if (result == MSG_SEND_FAILED) return false;
 
-    uint64_t record_id; // currently unused beyond persistence -- Part C
-                        // wires this into BLE pending-sync tracking.
+    uint64_t record_id = 0; // appendMessage()'s out-param; queueContactMessageForAppSync()
+                            // doesn't need it -- see that declaration's comment.
     uint8_t text_len = (uint8_t)strlen(text);
     if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
     _store->appendMessage(makeContactMsgLogKey(recipient), timestamp, /*path_len=*/0xFF, TXT_TYPE_PLAIN,
@@ -311,11 +311,38 @@ private:
   // ui-handheld only) can reuse it without duplicating the frame-building
   // logic. Gating these declarations behind the flag would break contact/
   // channel message delivery to the companion app on every OTHER variant.
+  //
+  // On an ENABLE_MESSAGE_HISTORY build, these do NOT enqueue into the RAM
+  // offline_queue at all -- the MsgLog record appendMessage() just wrote
+  // already durably holds this message with MSG_LOG_FLAG_PENDING_SYNC set,
+  // and CMD_SYNC_NEXT_MESSAGE's handler pulls directly from that persisted
+  // set (buildNextPendingMessageFrame(), below) instead of a separate
+  // RAM-only queue that could lose entries to a reboot or an eviction
+  // policy before the app ever connects.
   void queueChannelMessageForAppSync(uint8_t channel_idx, uint8_t path_len, int8_t snr,
                                       uint32_t app_timestamp, const char* text);
   void queueContactMessageForAppSync(const uint8_t pub_key[], uint8_t path_len, int8_t snr, uint8_t txt_type,
                                       uint32_t app_timestamp, const uint8_t* extra, int extra_len, const char* text);
-  int getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]) override { 
+#ifdef ENABLE_MESSAGE_HISTORY
+  // Builds the next pending message's app-sync frame directly from the
+  // persistent MsgLog store (oldest PENDING_SYNC record first), deleting
+  // that record once the frame is built -- called from CMD_SYNC_NEXT_
+  // MESSAGE's handler in preference to the RAM offline_queue. Returns the
+  // frame length, or 0 if nothing is pending / buildable.
+  int buildNextPendingMessageFrame(uint8_t* frame);
+#endif
+  // "How many messages are waiting for the app" for the on-device
+  // notification badge -- offline_queue alone undercounts on an
+  // ENABLE_MESSAGE_HISTORY build, since text messages no longer live
+  // there (see queueChannelMessageForAppSync()'s comment).
+  int pendingMessageCount() {
+#ifdef ENABLE_MESSAGE_HISTORY
+    return offline_queue_len + _store->countPendingSyncMessages();
+#else
+    return offline_queue_len;
+#endif
+  }
+  int getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]) override {
     return _store->getBlobByKey(key, key_len, dest_buf);
   }
   bool putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], int len) override {
@@ -361,8 +388,6 @@ private:
   struct Frame {
     uint8_t len;
     uint8_t buf[MAX_FRAME_SIZE];
-
-    bool isChannelMsg() const;
   };
   int offline_queue_len;
   Frame offline_queue[OFFLINE_QUEUE_SIZE];

@@ -96,6 +96,62 @@ displays correctly on another node's Android companion app, and received
 messages/contact browsing/compose-and-send all confirmed working
 end-to-end.
 
+**App-sync redone to serve directly from persistent MsgLog, hardware-confirmed
+(2026-07-13).** Hardware testing surfaced two real problems with the
+original app-sync design (a RAM-only 16-slot `offline_queue`, drained by
+`CMD_SYNC_NEXT_MESSAGE`, that `queueChannelMessageForAppSync()`/
+`queueContactMessageForAppSync()` fed): (1) its eviction policy always
+dropped the oldest *channel* message first, unconditionally protecting
+contact messages — a bias that, once outgoing sends also started
+competing for the same 16 slots, could wipe out every channel message
+before the phone ever connected ("I still don't see channel messages in
+app"); (2) more fundamentally, the queue was pure RAM state with no
+relationship to the durable `MsgLog` store, so anything not yet delivered
+was lost outright on any reboot/reflash, and per explicit direction
+("persisted only until Android app connected... downloadable"), that's
+backwards — the persistent store should *be* the queue, not a passive
+copy sitting next to a fragile one.
+
+Redone: `queueChannelMessageForAppSync()`/`queueContactMessageForAppSync()`
+no longer enqueue into `offline_queue` at all on an `ENABLE_MESSAGE_HISTORY`
+build (the `appendMessage()` record they were built from already durably
+holds the message with `MSG_LOG_FLAG_PENDING_SYNC` set). New
+`DataStore::getNextPendingSyncMessage()`/`countPendingSyncMessages()` scan
+`MsgLog` for oldest-pending-first; new `MyMesh::buildNextPendingMessageFrame()`
+builds the exact same `RESP_CODE_CHANNEL_MSG_RECV(_V3)`/
+`RESP_CODE_CONTACT_MSG_RECV(_V3)` wire frames directly from a `MsgLogRecord`
+(reconstructing `channel_idx` from the record's `sha256(secret)` key by
+scanning channel slots; contact records already store the raw `pub_key`
+as their key, so no lookup is needed there), then calls the new
+`DataStore::deleteMessage()` (invalidates the record outright — `version=0`,
+the same single-byte trick eviction already used) once the frame is built.
+`CMD_SYNC_NEXT_MESSAGE`'s handler now tries this first, falling back to
+the plain `offline_queue` (fixed to a straightforward oldest-evicted-first
+FIFO, no more channel-message bias) only for traffic that was never part
+of message history to begin with (`RESP_CODE_CHANNEL_DATA_RECV` — raw
+channel data, not chat text). Non-`ENABLE_MESSAGE_HISTORY` builds are
+completely unaffected — `queueChannelMessageForAppSync()`/
+`queueContactMessageForAppSync()` still build+enqueue exactly as before on
+those variants, verified via the usual Heltec/ESP32 sanity builds (RAM
+matched baseline exactly both times).
+
+One accepted behavior change: the app-sync frame's timestamp field is now
+always this device's own local receive/send time (`MsgLogRecord.timestamp`),
+not the sender-embedded timestamp the original `onChannelMessageRecv()`
+path used to forward verbatim — `MsgLogRecord` never stored the
+sender-embedded value in the first place (a deliberate earlier fix for
+this GPS-less board's unsynced-RTC bug), so building the frame from the
+persisted record loses that distinction. Judged an acceptable, arguably
+more-consistent tradeoff (the on-device display and the app now agree on
+one timestamp source) rather than adding a second stored timestamp field
+to recover it.
+
+**Confirmed on real hardware**: sent/received channel and contact
+messages while the phone was disconnected, confirmed both appear in
+on-device history, then connected the app and confirmed both message
+types download to it and disappear from on-device history immediately
+afterward.
+
 ## Done
 
 ### Revised implementation order, step 1 — build flags
@@ -367,11 +423,19 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
   skipped** — this needs real hardware measurement I can't perform
   autonomously. The wiring is in place; its worst-case latency and
   flash-wear impact on live radio/BLE handling is unverified.
-- **Part C** (`writeFrameChecked()`/`tryEnqueue()`/completion FIFO, the
-  three pinned timing constants, `record_id` wired into BLE pending-sync/
-  `offline_queue`) — **not implemented**; still design-only. Today's
-  `record_id` from `appendMessage()` is captured but unused beyond
-  persistence itself.
+- **Part C, partially superseded**: `record_id` IS now wired into the
+  app-sync path (see "App-sync redone" above) — `CMD_SYNC_NEXT_MESSAGE`
+  serves directly from `MsgLog`'s `PENDING_SYNC` set and deletes each
+  record once delivered, which covers the core "don't lose messages
+  before the app connects" goal without the rest of Part C's machinery.
+  Still **not implemented**: `writeFrameChecked()`/`tryEnqueue()`/a
+  completion-tracking FIFO with the three pinned timing constants, or any
+  retry/ack-confirmation semantics — delivery here is "handed to
+  `_serial->writeFrame()` once, then deleted," not confirmed-received by
+  the app. `clearPendingSync()` (a softer "mark synced, keep the record"
+  primitive Part C's fuller design was built around) still exists but is
+  unused — deletion was chosen instead per explicit direction that
+  on-device history should not outlive the app's copy of it.
 - **Filesystem adapter abstraction** (plan Part E) — still not built;
   this is why the message-history file-I/O layer (header validation,
   3-phase write, eviction selection) has no fault-injected unit tests,
@@ -404,14 +468,15 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
    fault-injected tests for the message-history file-I/O layer itself
    (not just the pure record format) and a real `ChannelListScreen`
    slot-mapping test.
-4. Part C's transport completion work (`writeFrameChecked()`/
-   `tryEnqueue()`/completion FIFO, wiring `record_id` into BLE
-   pending-sync) — self-contained, no dependency on the contested
-   preference state machine. Note: the app-sync *reachability* half of
-   this (outgoing messages showing up in the companion app after
-   reconnect) is now covered by reusing `offline_queue`; what's still
-   missing is Part C's own completion-tracking/retry machinery around
-   `record_id`.
+4. Part C's remaining transport completion work
+   (`writeFrameChecked()`/`tryEnqueue()`/a completion-tracking FIFO with
+   retry) — self-contained, no dependency on the contested preference
+   state machine. Note: the core "don't lose a message before the app
+   connects" goal is now covered (`CMD_SYNC_NEXT_MESSAGE` serves directly
+   from `MsgLog`'s `PENDING_SYNC` set, deleting each record once handed to
+   `_serial->writeFrame()`); what's still missing is confirming the app
+   actually *received* it before deleting — today a message is deleted
+   optimistically the moment it's written to the wire, not on any ack.
 5. Resolve the platform-capability guard and identity-recovery status
    for preferences (critique round 36), then implement the reset state
    machine.

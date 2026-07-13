@@ -117,11 +117,33 @@ public:
   bool getVisibleMessagePage(const MsgLogKey& key, int start, MsgLogRecord out[],
                               int max_out, int& out_filled, int& out_total_visible);
 
+  // Finds the oldest (smallest record_id) record still marked
+  // PENDING_SYNC, of any type/key -- this is the persistent store acting
+  // as the queue of "things the companion app hasn't downloaded yet" (see
+  // CMD_SYNC_NEXT_MESSAGE's handler), in place of a separate RAM-only
+  // queue that can lose entries to a reboot or a capacity-eviction policy
+  // before the app ever connects. False if nothing is pending.
+  bool getNextPendingSyncMessage(MsgLogRecord& out);
+
+  // Returns how many records are currently PENDING_SYNC -- used only for
+  // the on-device "N messages waiting" notification count, not for any
+  // delivery decision.
+  int countPendingSyncMessages();
+
   // Marks one record's PENDING_SYNC flag clear (Part C). A single-byte
   // rewrite against an already-committed record -- never touches the
   // 3-phase write or recomputes crc32 (flags isn't crc-covered). True
   // (no-op) if record_id isn't found.
   bool clearPendingSync(uint64_t record_id);
+
+  // Invalidates one record outright (version=0), immediately freeing its
+  // slot for reuse -- unlike clearPendingSync() (mutates a flag, keeps the
+  // record), this removes it entirely. Called once a message has actually
+  // been delivered to the companion app (CMD_SYNC_NEXT_MESSAGE): permanent
+  // on-device history is a bridge until the phone has a message, not a
+  // second copy kept alongside it forever. True (no-op) if record_id isn't
+  // found.
+  bool deleteMessage(uint64_t record_id);
 #endif
 
 private:

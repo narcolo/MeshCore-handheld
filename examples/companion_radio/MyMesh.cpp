@@ -211,28 +211,21 @@ void MyMesh::updateContactFromFrame(ContactInfo &contact, uint32_t& last_mod, co
   }
 }
 
-bool MyMesh::Frame::isChannelMsg() const {
-  return buf[0] == RESP_CODE_CHANNEL_MSG_RECV || buf[0] == RESP_CODE_CHANNEL_MSG_RECV_V3 ||
-         buf[0] == RESP_CODE_CHANNEL_DATA_RECV;
-}
-
 void MyMesh::addToOfflineQueue(const uint8_t frame[], int len) {
   if (offline_queue_len >= OFFLINE_QUEUE_SIZE) {
-    MESH_DEBUG_PRINTLN("WARN: offline_queue is full!");
-    int pos = 0;
-    while (pos < offline_queue_len) {
-      if (offline_queue[pos].isChannelMsg()) {
-        for (int i = pos; i < offline_queue_len - 1; i++) { // delete oldest channel msg from queue
-          offline_queue[i] = offline_queue[i + 1];
-        }
-        MESH_DEBUG_PRINTLN("INFO: removed oldest channel message from queue.");
-        offline_queue[offline_queue_len - 1].len = len;
-        memcpy(offline_queue[offline_queue_len - 1].buf, frame, len);
-        return;
-      }
-      pos++;
+    // Plain FIFO eviction: drop the oldest queued entry outright, whatever
+    // its type. On an ENABLE_MESSAGE_HISTORY build this queue only ever
+    // carries non-message traffic now (e.g. RESP_CODE_CHANNEL_DATA_RECV --
+    // see onChannelDataRecv()), since channel/contact text messages are
+    // served straight from the persistent MsgLog store instead (see
+    // buildNextPendingMessageFrame()); on other variants it's still the
+    // sole app-sync path for everything, same as always.
+    MESH_DEBUG_PRINTLN("WARN: offline_queue is full, dropping oldest entry.");
+    for (int i = 0; i < offline_queue_len - 1; i++) {
+      offline_queue[i] = offline_queue[i + 1];
     }
-    MESH_DEBUG_PRINTLN("INFO: no channel messages to remove from queue.");
+    offline_queue[offline_queue_len - 1].len = len;
+    memcpy(offline_queue[offline_queue_len - 1].buf, frame, len);
   } else {
     offline_queue[offline_queue_len].len = len;
     memcpy(offline_queue[offline_queue_len].buf, frame, len);
@@ -463,7 +456,16 @@ void MyMesh::queueContactMessageForAppSync(const uint8_t pub_key[], uint8_t path
   }
   memcpy(&out_frame[i], text, tlen);
   i += tlen;
+
+#ifndef ENABLE_MESSAGE_HISTORY
   addToOfflineQueue(out_frame, i);
+#endif
+  // On an ENABLE_MESSAGE_HISTORY build, the MsgLog record the caller just
+  // appended already durably holds this message with MSG_LOG_FLAG_PENDING_
+  // SYNC set -- CMD_SYNC_NEXT_MESSAGE's handler pulls directly from that
+  // persisted set (buildNextPendingMessageFrame()) instead, so the frame
+  // just built above is intentionally not enqueued here (avoids delivering
+  // the same message twice).
 
   if (_serial->isConnected()) {
     uint8_t frame[1];
@@ -489,8 +491,7 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
     // this handheld's RTC may never be time-synced (no GPS), so an age
     // computed against a remote clock can go negative/nonsensical the
     // moment the two clocks disagree.
-    uint64_t record_id; // currently unused beyond persistence -- Part C
-                        // wires this into BLE pending-sync tracking.
+    uint64_t record_id = 0;
     uint8_t text_len = (uint8_t)strlen(text);
     if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
     _store->appendMessage(makeContactMsgLogKey(from), getRTCClock()->getCurrentTime(), path_len, txt_type,
@@ -505,7 +506,7 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
   // we only want to show text messages on display, not cli data
   bool should_display = txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN;
   if (should_display && _ui) {
-    _ui->newMsg(path_len, from.name, text, offline_queue_len);
+    _ui->newMsg(path_len, from.name, text, pendingMessageCount());
     if (!_serial->isConnected()) {
       _ui->notify(UIEventType::contactMessage);
     }
@@ -613,7 +614,14 @@ void MyMesh::queueChannelMessageForAppSync(uint8_t channel_idx, uint8_t path_len
   }
   memcpy(&out_frame[i], text, tlen);
   i += tlen;
+
+#ifndef ENABLE_MESSAGE_HISTORY
   addToOfflineQueue(out_frame, i);
+#endif
+  // See queueContactMessageForAppSync()'s matching comment -- on an
+  // ENABLE_MESSAGE_HISTORY build the frame just built above is
+  // intentionally not enqueued; CMD_SYNC_NEXT_MESSAGE serves it from the
+  // persistent MsgLog store instead.
 
   if (_serial->isConnected()) {
     uint8_t frame[1];
@@ -641,9 +649,7 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
     // time-synced, since this build has no GPS) -- matches
     // MsgPreviewScreen::addPreview()'s existing convention of stamping
     // local receipt time for the same reason.
-    uint64_t record_id; // currently unused beyond persistence -- Part C
-                        // wires this into BLE pending-sync tracking, not
-                        // done here.
+    uint64_t record_id = 0;
     uint8_t text_len = (uint8_t)strlen(text);
     if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
     _store->appendMessage(makeChannelMsgLogKey(channel_details), getRTCClock()->getCurrentTime(),
@@ -665,9 +671,94 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   }
 #ifdef DISPLAY_CLASS
   const char *channel_name = has_channel_details ? channel_details.name : "Unknown";
-  if (_ui) _ui->newMsg(path_len, channel_name, text, offline_queue_len);
+  if (_ui) _ui->newMsg(path_len, channel_name, text, pendingMessageCount());
 #endif
 }
+
+#ifdef ENABLE_MESSAGE_HISTORY
+// Serves CMD_SYNC_NEXT_MESSAGE straight from the persistent MsgLog store
+// instead of a separate RAM queue -- the store already durably holds every
+// not-yet-synced message (MSG_LOG_FLAG_PENDING_SYNC) across reboots, so
+// there's nothing left to lose to a capacity-eviction policy or a reset
+// before the app happens to connect. Deletes the record once its frame is
+// built (see DataStore::deleteMessage()): permanent on-device history is a
+// bridge until the phone has a message, not a second copy kept alongside
+// it forever. Returns the frame length, or 0 if nothing is pending/buildable.
+int MyMesh::buildNextPendingMessageFrame(uint8_t* frame) {
+  MsgLogRecord rec;
+  while (_store->getNextPendingSyncMessage(rec)) {
+    int len = 0;
+
+    if (rec.key.type == MSG_LOG_TYPE_CHANNEL) {
+      // The record's key is sha256(channel.secret) -- not the channel_idx
+      // the wire frame needs -- so find which slot (if any) still matches.
+      uint8_t channel_idx = 0xFF;
+      for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+        ChannelDetails ch;
+        if (getChannel(idx, ch) && ch.name[0] != 0 && msgLogKeyEquals(makeChannelMsgLogKey(ch), rec.key)) {
+          channel_idx = (uint8_t)idx;
+          break;
+        }
+      }
+      if (channel_idx == 0xFF) {
+        // Channel no longer exists on this device -- nothing to attribute
+        // this record to. Drop it and keep looking for the next pending one.
+        _store->deleteMessage(rec.record_id);
+        continue;
+      }
+
+      int i = 0;
+      if (app_target_ver >= 3) {
+        frame[i++] = RESP_CODE_CHANNEL_MSG_RECV_V3;
+        frame[i++] = rec.snr;
+        frame[i++] = 0; // reserved1
+        frame[i++] = 0; // reserved2
+      } else {
+        frame[i++] = RESP_CODE_CHANNEL_MSG_RECV;
+      }
+      frame[i++] = channel_idx;
+      frame[i++] = rec.path_len;
+      frame[i++] = TXT_TYPE_PLAIN;
+      memcpy(&frame[i], &rec.timestamp, 4);
+      i += 4;
+      int tlen = rec.text_len;
+      if (i + tlen > MAX_FRAME_SIZE) tlen = MAX_FRAME_SIZE - i;
+      memcpy(&frame[i], rec.text, tlen);
+      i += tlen;
+      len = i;
+    } else { // MSG_LOG_TYPE_CONTACT -- also covers TXT_TYPE_CLI_DATA (see queueMessage())
+      int i = 0;
+      if (app_target_ver >= 3) {
+        frame[i++] = RESP_CODE_CONTACT_MSG_RECV_V3;
+        frame[i++] = rec.snr;
+        frame[i++] = 0; // reserved1
+        frame[i++] = 0; // reserved2
+      } else {
+        frame[i++] = RESP_CODE_CONTACT_MSG_RECV;
+      }
+      memcpy(&frame[i], rec.key.id, 6); // contact keys ARE the raw pub_key (see makeContactMsgLogKey())
+      i += 6;
+      frame[i++] = rec.path_len;
+      frame[i++] = rec.txt_type;
+      memcpy(&frame[i], &rec.timestamp, 4);
+      i += 4;
+      if (rec.extra_len > 0) {
+        memcpy(&frame[i], rec.extra, rec.extra_len);
+        i += rec.extra_len;
+      }
+      int tlen = rec.text_len;
+      if (i + tlen > MAX_FRAME_SIZE) tlen = MAX_FRAME_SIZE - i;
+      memcpy(&frame[i], rec.text, tlen);
+      i += tlen;
+      len = i;
+    }
+
+    _store->deleteMessage(rec.record_id);
+    return len;
+  }
+  return 0;
+}
+#endif
 
 void MyMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint16_t data_type,
                                const uint8_t *data, size_t data_len) {
@@ -1435,11 +1526,22 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     }
   } else if (cmd_frame[0] == CMD_SYNC_NEXT_MESSAGE) {
-    int out_len;
-    if ((out_len = getFromOfflineQueue(out_frame)) > 0) {
+    int out_len = 0;
+#ifdef ENABLE_MESSAGE_HISTORY
+    // Persisted channel/contact text messages first (oldest pending),
+    // straight from MsgLog -- see buildNextPendingMessageFrame(). Falls
+    // through to the RAM offline_queue below only for traffic that was
+    // never persisted there in the first place (e.g. RESP_CODE_CHANNEL_
+    // DATA_RECV -- see onChannelDataRecv()).
+    out_len = buildNextPendingMessageFrame(out_frame);
+#endif
+    if (out_len <= 0) {
+      out_len = getFromOfflineQueue(out_frame);
+    }
+    if (out_len > 0) {
       _serial->writeFrame(out_frame, out_len);
 #ifdef DISPLAY_CLASS
-      if (_ui) _ui->msgRead(offline_queue_len);
+      if (_ui) _ui->msgRead(pendingMessageCount());
 #endif
     } else {
       out_frame[0] = RESP_CODE_NO_MORE_MESSAGES;

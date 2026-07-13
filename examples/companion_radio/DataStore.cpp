@@ -1126,6 +1126,50 @@ bool DataStore::getVisibleMessagePage(const MsgLogKey& key, int start, MsgLogRec
   return true;
 }
 
+bool DataStore::getNextPendingSyncMessage(MsgLogRecord& out) {
+  if (!ensureMessageStoreReady()) return false;
+
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_READ);
+  if (!file) return false;
+
+  bool found = false;
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  for (int slot = 0; slot < MSG_LOG_SLOT_COUNT; slot++) {
+    if (!file.seek(msgLogSlotOffset(slot))) { file.close(); return false; }
+    if (file.read(buf, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) { file.close(); return false; }
+    MsgLogRecord rec;
+    if (!decodeMsgLogRecord(buf, rec)) continue;
+    if (!(rec.flags & MSG_LOG_FLAG_PENDING_SYNC)) continue;
+    if (!found || rec.record_id < out.record_id) {
+      out = rec;
+      found = true;
+    }
+  }
+  file.close();
+  return found;
+}
+
+int DataStore::countPendingSyncMessages() {
+  if (!ensureMessageStoreReady()) return 0;
+
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_READ);
+  if (!file) return 0;
+
+  int count = 0;
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  for (int slot = 0; slot < MSG_LOG_SLOT_COUNT; slot++) {
+    if (!file.seek(msgLogSlotOffset(slot))) break;
+    if (file.read(buf, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) break;
+    MsgLogRecord rec;
+    if (!decodeMsgLogRecord(buf, rec)) continue;
+    if (rec.flags & MSG_LOG_FLAG_PENDING_SYNC) count++;
+  }
+  file.close();
+  return count;
+}
+
 bool DataStore::clearPendingSync(uint64_t record_id) {
   if (!ensureMessageStoreReady()) return false;
 
@@ -1148,6 +1192,36 @@ bool DataStore::clearPendingSync(uint64_t record_id) {
     // safety check, not a real race in this single-threaded firmware).
     uint8_t flags = rec.flags & (uint8_t)~MSG_LOG_FLAG_PENDING_SYNC;
     bool ok = file.seek(msgLogSlotOffset(slot) + 5 /* OFF_FLAGS, see MsgLog.cpp */) && (file.write(&flags, 1) == 1);
+    file.flush();
+    file.close();
+    return ok;
+  }
+  file.close();
+  return true; // record_id not found -- no-op, not an error
+}
+
+bool DataStore::deleteMessage(uint64_t record_id) {
+  if (!ensureMessageStoreReady()) return false;
+
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  File file = fs->open(MSG_LOG_FILENAME, FILE_O_WRITE);
+  if (!file) return false;
+
+  uint8_t buf[MSG_LOG_RECORD_SIZE];
+  for (int slot = 0; slot < MSG_LOG_SLOT_COUNT; slot++) {
+    if (!file.seek(msgLogSlotOffset(slot))) { file.close(); return false; }
+    if (file.read(buf, MSG_LOG_RECORD_SIZE) != MSG_LOG_RECORD_SIZE) { file.close(); return false; }
+    MsgLogRecord rec;
+    if (!decodeMsgLogRecord(buf, rec)) continue;
+    if (rec.record_id != record_id) continue;
+
+    // Single-byte version=0 write -- the same "invalidate" phase
+    // msgLogWriteRecordAtSlot() already relies on for eviction/overwrite,
+    // just without a following write of a replacement record. Immediately
+    // drops out of the next getVisibleMessagePage() scan and becomes an
+    // empty_slot candidate for appendMessage().
+    uint8_t zero = 0;
+    bool ok = file.seek(msgLogSlotOffset(slot)) && (file.write(&zero, 1) == 1);
     file.flush();
     file.close();
     return ok;
