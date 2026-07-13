@@ -59,6 +59,7 @@ class UITask : public AbstractUITask {
   UIScreen* contact_detail;
   UIScreen* channel_list;
   UIScreen* channel_messages;
+  UIScreen* compose_channel_message;
   UIScreen* add_hashtag_channel;
   UIScreen* rename_node;
   UIScreen* font_test;   // TEMPORARY debug screen -- remove once PolishFont5x7 is confirmed correct
@@ -95,6 +96,7 @@ public:
   void gotoDummyScreen(const char* title);
   void gotoRenameNode();
   void gotoAddHashtagChannel();
+  void gotoComposeChannelMessage(uint8_t channel_idx);
   void gotoFontTest();   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
   void showAlert(const char* text, int duration_millis);
   int  getMsgCount() const { return _msgcount; }

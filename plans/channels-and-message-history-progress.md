@@ -41,6 +41,20 @@ afterward — the same durability bar `saveChannels()` was held to. This
 is the core milestone the whole plan's persistent-history goal was
 about.
 
+**On-device channel message compose/send, hardware-confirmed
+(2026-07-13).** Not part of the original plan doc (which only specified
+receiving/browsing) — added per direct request. `ComposeChannelMessageScreen`
+(`TextFieldWidget` + Send/Cancel, `Charset::FULL`) reachable by pressing
+ENTER inside `ChannelMessagesScreen`; sends via
+`MyMesh::sendChannelMessage()`, the same `BaseChatMesh::
+sendGroupMessage()` primitive the existing `CMD_SEND_CHANNEL_TXT_MSG`
+companion-protocol handler already uses. **Confirmed on real hardware**:
+typed and sent a message from the device itself. Sent messages are
+deliberately NOT added to this device's own message-history log (the
+store persists received messages only, by design), so a sent message
+will not appear in this device's own `ChannelMessagesScreen` afterward —
+worth knowing if that surprises anyone testing this.
+
 ## Done
 
 ### Revised implementation order, step 1 — build flags
@@ -229,6 +243,24 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
   not built) to run under `env:native_history`; today it's verified only
   by real-firmware compilation and manual review, not fault-injected unit
   tests.
+
+### Channel message compose/send (not in the original plan doc)
+- `MyMesh::sendChannelMessage(channel_idx, text)` — thin facade over the
+  existing `BaseChatMesh::sendGroupMessage()`, using this device's own
+  local time (no remote timestamp exists for an on-device compose).
+- `ComposeChannelMessageScreen` (ui-handheld): `TextFieldWidget` with
+  `Charset::FULL` + Send/Cancel `ActionWidget`s, buffer sized `char[64]`.
+  Reached via `KEY_ENTER` inside `ChannelMessagesScreen` (previously
+  unused there). `ChannelMessagesScreen::setChannel()` now also takes
+  the raw `channel_idx` alongside the `MsgLogKey`, since sending needs
+  the real slot/`ChannelDetails`, not the key's sha256 digest.
+- New `Lang.h`/`Lang_EN.h`/`Lang_PL.h` entries: `COMPOSE_TITLE`,
+  `FIELD_MESSAGE`, `ACTION_SEND`, `ENTER_A_MESSAGE`, `MESSAGE_SENT`,
+  `SEND_FAILED`.
+- Sent messages are NOT persisted into the message-history store
+  (matches the plan's explicit "received messages only" scope for
+  Part B) — sending something does not make it appear in this device's
+  own `ChannelMessagesScreen` afterward.
 
 ## Known gaps / explicitly deferred
 

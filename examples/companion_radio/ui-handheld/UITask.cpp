@@ -745,9 +745,14 @@ private:
 // is pushed (mirrors RenameNodeScreen's reload() convention).
 class ChannelMessagesScreen : public UIScreen {
 public:
-  explicit ChannelMessagesScreen(NavStack* nav) : _nav(nav) { memset(&_key, 0, sizeof(_key)); }
+  ChannelMessagesScreen(NavStack* nav, UITask* task) : _nav(nav), _task(task) { memset(&_key, 0, sizeof(_key)); }
 
-  void setChannel(const MsgLogKey& key, const char* channel_name) {
+  // channel_idx is only needed to launch the compose screen (sending
+  // requires the real ChannelDetails/slot, not the sha256(secret) digest
+  // MsgLogKey history is keyed by) -- kept alongside the key rather than
+  // re-deriving one from the other.
+  void setChannel(uint8_t channel_idx, const MsgLogKey& key, const char* channel_name) {
+    _channel_idx = channel_idx;
     _key = key;
     display.translateUTF8ToBlocks(_title, channel_name, sizeof(_title));
     _pos = 0; // 0 = newest
@@ -815,15 +820,99 @@ public:
       if (_pos < total - 1) { _pos++; return true; } // older
       return true;
     }
+    if (c == KEY_ENTER) {
+      _task->gotoComposeChannelMessage(_channel_idx);
+      return true;
+    }
     if (c == KEY_CANCEL) return _nav->pop();
     return false;
   }
 
 private:
   NavStack* _nav;
+  UITask* _task;
+  uint8_t _channel_idx = 0;
   MsgLogKey _key;
   int _pos = 0;
   char _title[32];
+};
+
+// Compose-and-send flow for a channel: TextFieldWidget + Send/Cancel
+// ActionWidgets, mirrors AddHashtagChannelScreen's shape but uses the
+// default Charset::FULL (a real message body should allow Polish
+// glyphs, unlike a hashtag name that gets sha256()'d/stored as UTF-8 --
+// see Widgets.h's Charset comment). reset() must be called (by
+// UITask::gotoComposeChannelMessage(), below) every time before this
+// screen is pushed, so the field always starts blank and targets the
+// right channel, not whatever was left over from a prior attempt.
+//
+// Sending goes straight through MyMesh::sendChannelMessage() --
+// BaseChatMesh::sendGroupMessage() under the hood, the same primitive
+// CMD_SEND_CHANNEL_TXT_MSG's existing companion-protocol handler already
+// uses. A sent message is NOT added to this device's own message-history
+// log (that store persists received messages only, by design -- see
+// MsgLog.h) -- it will not appear in ChannelMessagesScreen afterward.
+class ComposeChannelMessageScreen : public UIScreen {
+public:
+  ComposeChannelMessageScreen(NavStack* nav, UITask* task)
+    : _task(task), _nav(nav),
+      _field(T(Str::FIELD_MESSAGE), _buf, sizeof(_buf)),
+      _send(T(Str::ACTION_SEND), &doSend, this),
+      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
+      _widgets{ &_field, &_send, &_cancel },   // must be set here, not in the body --
+      _form(nav, T(Str::COMPOSE_TITLE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
+    _buf[0] = 0;
+  }
+
+  void reset(uint8_t channel_idx) {
+    _channel_idx = channel_idx;
+    _buf[0] = 0;
+  }
+
+  int render(DisplayDriver& display) override { return _form.render(display); }
+  bool handleInput(char c) override { return _form.handleInput(c); }
+
+private:
+  static void doSend(void* ctx) {
+    ComposeChannelMessageScreen* self = (ComposeChannelMessageScreen*)ctx;
+
+    // TextFieldWidget's own commit path (KEY_ENTER while editing) already
+    // rtrim()s _buf; trim defensively here too in case doSend() is ever
+    // reached without going through that path first.
+    char trimmed[sizeof(self->_buf)];
+    strncpy(trimmed, self->_buf, sizeof(trimmed) - 1);
+    trimmed[sizeof(trimmed) - 1] = 0;
+    int n = (int)strlen(trimmed);
+    while (n > 0 && trimmed[n - 1] == ' ') trimmed[--n] = 0;
+
+    if (n == 0) {
+      self->_task->showAlert(T(Str::ENTER_A_MESSAGE), 1200);
+      return;
+    }
+
+    if (the_mesh.sendChannelMessage(self->_channel_idx, trimmed)) {
+      self->_task->showAlert(T(Str::MESSAGE_SENT), 1000);
+      self->_nav->pop();
+    } else {
+      self->_task->showAlert(T(Str::SEND_FAILED), 1200);
+      // stay on this screen -- the typed text is still there, so the
+      // operator can retry without retyping it.
+    }
+  }
+
+  static void doCancel(void* ctx) {
+    ((ComposeChannelMessageScreen*)ctx)->_nav->pop();
+  }
+
+  UITask* _task;
+  NavStack* _nav;
+  uint8_t _channel_idx = 0;
+  char _buf[64];
+  TextFieldWidget _field;
+  ActionWidget _send;
+  ActionWidget _cancel;
+  Widget* _widgets[3];
+  FormScreen _form;
 };
 
 // Mirrors ContactListScreen, but unlike contacts, channel slots can have
@@ -909,7 +998,7 @@ public:
       }
       ChannelDetails ch;
       if (the_mesh.getChannel(_slots[_sel], ch)) {  // _slots[_sel] is the physical slot, not _sel itself
-        _messages->setChannel(MyMesh::makeChannelMsgLogKey(ch), ch.name);
+        _messages->setChannel(_slots[_sel], MyMesh::makeChannelMsgLogKey(ch), ch.name);
         _nav->push(_messages);
       }
       return true;
@@ -1200,7 +1289,8 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 
   contact_detail = new ContactDetailScreen(&_nav);
   contact_list = new ContactListScreen(&_nav, (ContactDetailScreen*)contact_detail, &rtc_clock);
-  channel_messages = new ChannelMessagesScreen(&_nav);
+  channel_messages = new ChannelMessagesScreen(&_nav, this);
+  compose_channel_message = new ComposeChannelMessageScreen(&_nav, this);
   add_hashtag_channel = new AddHashtagChannelScreen(&_nav, this);
   channel_list = new ChannelListScreen(&_nav, (ChannelMessagesScreen*)channel_messages, this);
   rename_node = new RenameNodeScreen(&_nav, node_prefs);
@@ -1343,6 +1433,11 @@ void UITask::gotoRenameNode() {
 void UITask::gotoAddHashtagChannel() {
   ((AddHashtagChannelScreen *) add_hashtag_channel)->reset();   // always start blank, not a stale attempt
   _nav.push(add_hashtag_channel);
+}
+
+void UITask::gotoComposeChannelMessage(uint8_t channel_idx) {
+  ((ComposeChannelMessageScreen *) compose_channel_message)->reset(channel_idx);   // always start blank, not a stale attempt
+  _nav.push(compose_channel_message);
 }
 
 void UITask::gotoFontTest() {   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct

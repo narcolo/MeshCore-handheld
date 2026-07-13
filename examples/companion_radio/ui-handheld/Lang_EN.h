@@ -86,6 +86,13 @@ inline const char* T(Str s) {
 
     case Str::NOT_IMPLEMENTED:  return "not implemented yet";
     case Str::BACK_RETURN:      return "Back: return";
+
+    case Str::COMPOSE_TITLE:    return "New message";
+    case Str::FIELD_MESSAGE:    return "Message";
+    case Str::ACTION_SEND:      return "Send";
+    case Str::ENTER_A_MESSAGE:  return "Enter a message";
+    case Str::MESSAGE_SENT:     return "Message sent";
+    case Str::SEND_FAILED:      return "Send failed";
   }
   return "?";
 }

@@ -211,6 +211,21 @@ public:
                               int max_out, int& out_filled, int& out_total_visible) {
     return _store->getVisibleMessagePage(key, start, out, max_out, out_filled, out_total_visible);
   }
+
+  // On-device compose/send -- same underlying primitive
+  // CMD_SEND_CHANNEL_TXT_MSG's existing handler already uses
+  // (BaseChatMesh::sendGroupMessage(), MyMesh.cpp:1177), just using this
+  // device's own local time instead of a companion-app-supplied
+  // timestamp (there is no remote timestamp to use for an on-device
+  // compose). Deliberately does NOT call appendMessage() -- this design's
+  // message-history store persists RECEIVED messages only (see MsgLog.h),
+  // not a two-way sent/received conversation log, so a sent message will
+  // not appear in this device's own ChannelMessagesScreen afterward.
+  bool sendChannelMessage(uint8_t channel_idx, const char* text) {
+    ChannelDetails ch;
+    if (!getChannel(channel_idx, ch) || ch.name[0] == 0) return false;
+    return sendGroupMessage(getRTCClock()->getCurrentTime(), ch.channel, _prefs.node_name, text, (int)strlen(text));
+  }
 #endif
 
 #if ENV_INCLUDE_GPS == 1

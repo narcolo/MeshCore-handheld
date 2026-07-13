@@ -114,6 +114,13 @@ inline const char* T(Str s) {
 
     case Str::NOT_IMPLEMENTED:  return "jeszcze niezaimplementowane";
     case Str::BACK_RETURN:      return "Wstecz: powr" "\x90" "t";
+
+    case Str::COMPOSE_TITLE:    return "Nowa wiadomo" "\x8A" "\x82";
+    case Str::FIELD_MESSAGE:    return "Wiadomo" "\x8A" "\x82";
+    case Str::ACTION_SEND:      return "Wy" "\x8A" "lij";
+    case Str::ENTER_A_MESSAGE:  return "Podaj wiadomo" "\x8A" "\x82";
+    case Str::MESSAGE_SENT:     return "Wiadomo" "\x8A" "\x82 wys" "\x86" "ana";
+    case Str::SEND_FAILED:      return "B" "\x86" "\x80" "d wysy" "\x86" "ki";
   }
   return "?";
 }
