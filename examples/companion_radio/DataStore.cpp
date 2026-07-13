@@ -1001,7 +1001,7 @@ bool DataStore::msgLogScanForAppend(const MsgLogKey& key, MsgLogScanResult& out)
 bool DataStore::appendMessage(const MsgLogKey& key, uint32_t timestamp, uint8_t path_len,
                                uint8_t txt_type, int8_t snr, const uint8_t* extra, uint8_t extra_len,
                                const char* origin, const char* text, uint8_t text_len,
-                               uint64_t& out_record_id) {
+                               bool outgoing, uint64_t& out_record_id) {
   out_record_id = 0;
   if (!ensureMessageStoreReady()) return false;
 
@@ -1058,7 +1058,7 @@ bool DataStore::appendMessage(const MsgLogKey& key, uint32_t timestamp, uint8_t 
   uint8_t clamped_text_len = text_len > MSG_LOG_TEXT_LEN ? MSG_LOG_TEXT_LEN : text_len;
   memcpy(rec.text, text, clamped_text_len);
   rec.text_len = clamped_text_len;
-  rec.flags = MSG_LOG_FLAG_PENDING_SYNC;
+  rec.flags = MSG_LOG_FLAG_PENDING_SYNC | (outgoing ? MSG_LOG_FLAG_OUTGOING : 0);
 
   if (!msgLogWriteRecordAtSlot(target_slot, /*version=*/1, rec)) {
     return false; // record_id still consumed, per the design above

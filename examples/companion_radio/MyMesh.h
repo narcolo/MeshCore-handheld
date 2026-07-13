@@ -214,17 +214,71 @@ public:
 
   // On-device compose/send -- same underlying primitive
   // CMD_SEND_CHANNEL_TXT_MSG's existing handler already uses
-  // (BaseChatMesh::sendGroupMessage(), MyMesh.cpp:1177), just using this
-  // device's own local time instead of a companion-app-supplied
-  // timestamp (there is no remote timestamp to use for an on-device
-  // compose). Deliberately does NOT call appendMessage() -- this design's
-  // message-history store persists RECEIVED messages only (see MsgLog.h),
-  // not a two-way sent/received conversation log, so a sent message will
-  // not appear in this device's own ChannelMessagesScreen afterward.
+  // (BaseChatMesh::sendGroupMessage()), just using this device's own
+  // local time instead of a companion-app-supplied timestamp (there is
+  // no remote timestamp to use for an on-device compose).
+  //
+  // A sent message IS persisted (marked MSG_LOG_FLAG_OUTGOING) so it
+  // shows up alongside received ones in this device's own
+  // ChannelMessagesScreen, and is ALSO queued for the companion app via
+  // the same offline_queue/CMD_SYNC_NEXT_MESSAGE pipeline
+  // onChannelMessageRecv() uses, so an app that connects later (even
+  // long after this message was sent) learns about it too -- both are
+  // additions past the original plan's "received messages only" scope,
+  // added specifically to support on-device compose.
   bool sendChannelMessage(uint8_t channel_idx, const char* text) {
     ChannelDetails ch;
     if (!getChannel(channel_idx, ch) || ch.name[0] == 0) return false;
-    return sendGroupMessage(getRTCClock()->getCurrentTime(), ch.channel, _prefs.node_name, text, (int)strlen(text));
+
+    uint32_t timestamp = getRTCClock()->getCurrentTime();
+    if (!sendGroupMessage(timestamp, ch.channel, _prefs.node_name, text, (int)strlen(text))) return false;
+
+    // Reconstruct the exact "SenderName: text" shape sendGroupMessage()
+    // already baked into the over-the-air packet (BaseChatMesh.cpp does
+    // this same sprintf internally, but privately -- not exposed), so
+    // this device's own record of what it sent matches exactly what
+    // every other participant's device will decrypt and show for this
+    // same broadcast.
+    char prefixed[MSG_LOG_TEXT_LEN + 1];
+    snprintf(prefixed, sizeof(prefixed), "%s: %s", _prefs.node_name, text);
+
+    uint64_t record_id; // currently unused beyond persistence -- Part C
+                        // wires this into BLE pending-sync tracking.
+    uint8_t text_len = (uint8_t)strlen(prefixed);
+    if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
+    _store->appendMessage(makeChannelMsgLogKey(ch), timestamp, /*path_len=*/0xFF, TXT_TYPE_PLAIN,
+                           /*snr=*/0, nullptr, 0, ch.name, prefixed, text_len, /*outgoing=*/true, record_id);
+
+    queueChannelMessageForAppSync(channel_idx, /*path_len=*/0xFF, /*snr=*/0, timestamp, prefixed);
+
+    return true;
+  }
+
+  // Same shape as sendChannelMessage(), for a direct 1:1 contact message.
+  // Unlike channel messages, BaseChatMesh::sendMessage() does not embed
+  // any "sender: " prefix into the text (a direct message's identity
+  // comes from the shared-secret/recipient pairing itself, not a text
+  // convention), so the persisted/app-synced text is exactly what was
+  // typed, unmodified. Uses attempt=0 and discards the expected_ack/
+  // est_timeout out-params -- no delivery-confirmation UI exists for
+  // this on-device compose flow, matching the plan's fire-and-forget
+  // scope for the channel version.
+  bool sendContactMessage(const ContactInfo& recipient, const char* text) {
+    uint32_t timestamp = getRTCClock()->getCurrentTime();
+    uint32_t expected_ack, est_timeout;
+    int result = sendMessage(recipient, timestamp, /*attempt=*/0, text, expected_ack, est_timeout);
+    if (result == MSG_SEND_FAILED) return false;
+
+    uint64_t record_id; // currently unused beyond persistence -- Part C
+                        // wires this into BLE pending-sync tracking.
+    uint8_t text_len = (uint8_t)strlen(text);
+    if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
+    _store->appendMessage(makeContactMsgLogKey(recipient), timestamp, /*path_len=*/0xFF, TXT_TYPE_PLAIN,
+                           /*snr=*/0, nullptr, 0, recipient.name, text, text_len, /*outgoing=*/true, record_id);
+
+    queueContactMessageForAppSync(recipient.id.pub_key, /*path_len=*/0xFF, /*snr=*/0, TXT_TYPE_PLAIN,
+                                   timestamp, nullptr, 0, text);
+    return true;
   }
 #endif
 
@@ -250,6 +304,17 @@ private:
   void updateContactFromFrame(ContactInfo &contact, uint32_t& last_mod, const uint8_t *frame, int len);
   void addToOfflineQueue(const uint8_t frame[], int len);
   int getFromOfflineQueue(uint8_t frame[]);
+  // Shared, portable-scope (NOT gated by ENABLE_MESSAGE_HISTORY) -- this
+  // is the pre-existing app-sync mechanism every companion-radio variant
+  // needs, just factored out of onChannelMessageRecv()/queueMessage() so
+  // the new on-device compose/send path (ENABLE_MESSAGE_HISTORY-gated,
+  // ui-handheld only) can reuse it without duplicating the frame-building
+  // logic. Gating these declarations behind the flag would break contact/
+  // channel message delivery to the companion app on every OTHER variant.
+  void queueChannelMessageForAppSync(uint8_t channel_idx, uint8_t path_len, int8_t snr,
+                                      uint32_t app_timestamp, const char* text);
+  void queueContactMessageForAppSync(const uint8_t pub_key[], uint8_t path_len, int8_t snr, uint8_t txt_type,
+                                      uint32_t app_timestamp, const uint8_t* extra, int extra_len, const char* text);
   int getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]) override { 
     return _store->getBlobByKey(key, key_len, dest_buf);
   }

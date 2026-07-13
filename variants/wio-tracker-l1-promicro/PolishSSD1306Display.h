@@ -85,4 +85,62 @@ public:
     }
     dest[j] = 0;
   }
+
+  // Inverse of translateUTF8ToBlocks(): PolishFont5x7's single-byte
+  // 0x80-0x91 codepoints back to their two-byte UTF-8 sequences. Needed
+  // because TextFieldWidget (Charset::FULL) stores typed Polish letters as
+  // these codepage bytes directly -- composed message text must be
+  // converted back to real UTF-8 before it goes out over the mesh or into
+  // persisted message history, otherwise other MeshCore clients (e.g. the
+  // Android companion app) receive raw single bytes that aren't valid
+  // UTF-8 and render as mojibake / '?'.
+  void translateBlocksToUTF8(char* dest, const char* src, size_t dest_size) override {
+    struct Mapping { uint8_t b1, b2; char in; };
+    static const Mapping table[] = {
+      { 0xC4, 0x85, '\x80' }, // ą
+      { 0xC4, 0x84, '\x81' }, // Ą
+      { 0xC4, 0x87, '\x82' }, // ć
+      { 0xC4, 0x86, '\x83' }, // Ć
+      { 0xC4, 0x99, '\x84' }, // ę
+      { 0xC4, 0x98, '\x85' }, // Ę
+      { 0xC5, 0x82, '\x86' }, // ł
+      { 0xC5, 0x81, '\x87' }, // Ł
+      { 0xC5, 0x84, '\x88' }, // ń
+      { 0xC5, 0x83, '\x89' }, // Ń
+      { 0xC5, 0x9B, '\x8A' }, // ś
+      { 0xC5, 0x9A, '\x8B' }, // Ś
+      { 0xC5, 0xBA, '\x8C' }, // ź
+      { 0xC5, 0xB9, '\x8D' }, // Ź
+      { 0xC5, 0xBC, '\x8E' }, // ż
+      { 0xC5, 0xBB, '\x8F' }, // Ż
+      { 0xC3, 0xB3, '\x90' }, // ó
+      { 0xC3, 0x93, '\x91' }, // Ó
+    };
+
+    size_t j = 0;
+    for (size_t i = 0; src[i] != 0; i++) {
+      unsigned char c = (unsigned char)src[i];
+      const Mapping* found = nullptr;
+      if (c >= 0x80 && c <= 0x91) {
+        for (auto& m : table) {
+          if (m.in == (char)c) { found = &m; break; }
+        }
+      }
+      if (found) {
+        if (j + 2 >= dest_size) break;
+        dest[j++] = (char)found->b1;
+        dest[j++] = (char)found->b2;
+      } else if (c < 0x80) {
+        if (j + 1 >= dest_size) break;
+        dest[j++] = (char)c;
+      } else {
+        // 0x7F block placeholder or any other stray high byte: the original
+        // UTF-8 it may have replaced (see translateUTF8ToBlocks()) is gone,
+        // so emit '?' rather than an invalid/undefined byte.
+        if (j + 1 >= dest_size) break;
+        dest[j++] = '?';
+      }
+    }
+    dest[j] = 0;
+  }
 };

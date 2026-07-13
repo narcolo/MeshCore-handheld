@@ -537,14 +537,15 @@ static void act_rename_node(void* ctx) { ((UITask*)ctx)->gotoRenameNode(); }
 // anything about ContactInfo.
 class ContactDetailScreen : public UIScreen {
 public:
-  explicit ContactDetailScreen(NavStack* nav)
-    : _line1(_buf1), _line2(_buf2), _line3(_buf3),
+  ContactDetailScreen(NavStack* nav, UITask* task)
+    : _task(task), _line1(_buf1), _line2(_buf2), _line3(_buf3),
       _widgets{ &_line1, &_line2, &_line3 },   // must be set here, not in the body --
       _form(nav, _title, _widgets, 3) {        // _form's ctor reads _widgets[i] immediately
     strcpy(_title, T(Str::CONTACT_TITLE));
   }
 
   void setContact(const ContactInfo& c, mesh::RTCClock* rtc) {
+    _contact = c; // kept for the compose-message trigger below, not just display
     display.translateUTF8ToBlocks(_title, c.name, sizeof(_title));
 
     const char* type_name;
@@ -578,14 +579,199 @@ public:
   }
 
   int render(DisplayDriver& display) override { return _form.render(display); }
-  bool handleInput(char c) override { return _form.handleInput(c); }
+  bool handleInput(char c) override {
+    // ENTER is otherwise unused here (all three rows are non-focusable
+    // LabelWidgets, so FormScreen's own handleInput() never sees KEY_ENTER
+    // do anything) -- reused to open this contact's message history
+    // (mirrors ChannelListScreen -> ChannelMessagesScreen), from which
+    // ENTER again reaches compose. Checked before delegating to _form so
+    // it takes priority over FormScreen's (currently inert) default handling.
+    if (c == KEY_ENTER) {
+      _task->gotoContactMessages(_contact);
+      return true;
+    }
+    return _form.handleInput(c);
+  }
 
 private:
+  UITask* _task;
+  ContactInfo _contact;
   char _title[32];
   char _buf1[32], _buf2[32], _buf3[32];
   LabelWidget _line1, _line2, _line3;
   Widget* _widgets[3];
   FormScreen _form;
+};
+
+// Compose-and-send flow for a direct contact message -- mirrors
+// ComposeChannelMessageScreen exactly, just targeting a ContactInfo
+// (copied by value at selection time in ContactListScreen, not looked up
+// again by index -- contacts don't have the "stable slot" guarantee
+// channels do, so holding the value directly avoids re-deriving it from
+// a possibly-stale index). Sends via MyMesh::sendContactMessage().
+class ComposeContactMessageScreen : public UIScreen {
+public:
+  ComposeContactMessageScreen(NavStack* nav, UITask* task)
+    : _task(task), _nav(nav),
+      _field(T(Str::FIELD_MESSAGE), _buf, sizeof(_buf)),
+      _send(T(Str::ACTION_SEND), &doSend, this),
+      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
+      _widgets{ &_field, &_send, &_cancel },   // must be set here, not in the body --
+      _form(nav, T(Str::COMPOSE_TITLE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
+    _buf[0] = 0;
+  }
+
+  void reset(const ContactInfo& recipient) {
+    _recipient = recipient;
+    _buf[0] = 0;
+  }
+
+  int render(DisplayDriver& display) override { return _form.render(display); }
+  bool handleInput(char c) override { return _form.handleInput(c); }
+
+private:
+  static void doSend(void* ctx) {
+    ComposeContactMessageScreen* self = (ComposeContactMessageScreen*)ctx;
+
+    char trimmed[sizeof(self->_buf)];
+    strncpy(trimmed, self->_buf, sizeof(trimmed) - 1);
+    trimmed[sizeof(trimmed) - 1] = 0;
+    int n = (int)strlen(trimmed);
+    while (n > 0 && trimmed[n - 1] == ' ') trimmed[--n] = 0;
+
+    if (n == 0) {
+      self->_task->showAlert(T(Str::ENTER_A_MESSAGE), 1200);
+      return;
+    }
+
+    // trimmed is still in PolishFont5x7's local codepage (0x80-0x91) --
+    // TextFieldWidget stores exactly what cycleChar() wrote into _buf.
+    // Convert back to real UTF-8 before this leaves the device: the mesh
+    // wire format and MsgLog persistence both expect UTF-8, and every other
+    // MeshCore client (e.g. the Android companion app) can only decode that.
+    char utf8[sizeof(trimmed) * 2];
+    display.translateBlocksToUTF8(utf8, trimmed, sizeof(utf8));
+
+    if (the_mesh.sendContactMessage(self->_recipient, utf8)) {
+      self->_task->showAlert(T(Str::MESSAGE_SENT), 1000);
+      self->_nav->pop();
+    } else {
+      self->_task->showAlert(T(Str::SEND_FAILED), 1200);
+      // stay on this screen -- the typed text is still there, so the
+      // operator can retry without retyping it.
+    }
+  }
+
+  static void doCancel(void* ctx) {
+    ((ComposeContactMessageScreen*)ctx)->_nav->pop();
+  }
+
+  UITask* _task;
+  NavStack* _nav;
+  ContactInfo _recipient;
+  char _buf[64];
+  TextFieldWidget _field;
+  ActionWidget _send;
+  ActionWidget _cancel;
+  Widget* _widgets[3];
+  FormScreen _form;
+};
+
+// Shows the messages durably logged for one contact (MyMesh::
+// getVisibleMessagePage(), backed by DataStore's flash-persisted
+// message-history store -- see plans/channels-and-message-history.md
+// Part B) -- mirrors ChannelMessagesScreen exactly, just keyed by the
+// contact's raw pub_key (MyMesh::makeContactMsgLogKey()) instead of
+// sha256(channel.secret). setContact() sets which contact to show and
+// resets scroll position to newest; called every time before this screen
+// is pushed (mirrors ChannelMessagesScreen::setChannel()'s convention).
+class ContactMessagesScreen : public UIScreen {
+public:
+  ContactMessagesScreen(NavStack* nav, UITask* task) : _nav(nav), _task(task) { memset(&_key, 0, sizeof(_key)); }
+
+  void setContact(const ContactInfo& contact, const MsgLogKey& key) {
+    _contact = contact;
+    _key = key;
+    display.translateUTF8ToBlocks(_title, contact.name, sizeof(_title));
+    _pos = 0; // 0 = newest
+  }
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print(_title);
+    display.drawRect(0, 11, display.width(), 1);
+
+    MsgLogRecord msg;
+    int filled = 0, total = 0;
+    if (!the_mesh.getVisibleMessagePage(_key, _pos, &msg, 1, filled, total) || filled == 0) {
+      display.setColor(DisplayDriver::LIGHT);
+      display.drawTextCentered(display.width() / 2, 30, T(Str::NO_MESSAGES_YET));
+      return 2000;
+    }
+
+    char tmp[16];
+    snprintf(tmp, sizeof(tmp), "%d/%d", _pos + 1, total);
+    display.setColor(DisplayDriver::GREEN);
+    display.setCursor(display.width() - display.getTextWidth(tmp) - 2, 0);
+    display.print(tmp);
+
+    // Absolute time, not elapsed-since math -- msg.timestamp is this
+    // device's own receive/send-time, so just format it directly rather
+    // than subtracting against "now". A text marker (not color -- see
+    // ChannelMessagesScreen's comment) distinguishes outgoing from received.
+    DateTime dt(msg.timestamp);
+    char timebuf[16];
+    bool outgoing = (msg.flags & MSG_LOG_FLAG_OUTGOING) != 0;
+    snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
+             dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
+    display.setCursor(0, 14);
+    display.setColor(DisplayDriver::GREEN);
+    display.print(timebuf);
+
+    // msg.text is NOT guaranteed null-terminated beyond msg.text_len (see
+    // MsgLog.h) -- copy exactly text_len bytes into a scratch buffer with
+    // an explicit terminator before it ever reaches translateUTF8ToBlocks(),
+    // which scans for NUL with a lookahead read.
+    char text_scratch[MSG_LOG_TEXT_LEN + 1];
+    uint8_t text_len = msg.text_len > MSG_LOG_TEXT_LEN ? MSG_LOG_TEXT_LEN : msg.text_len;
+    memcpy(text_scratch, msg.text, text_len);
+    text_scratch[text_len] = 0;
+
+    display.setCursor(0, 25);
+    display.setColor(DisplayDriver::LIGHT);
+    char filtered_msg[sizeof(text_scratch)];
+    display.translateUTF8ToBlocks(filtered_msg, text_scratch, sizeof(filtered_msg));
+    display.printWordWrap(filtered_msg, display.width());
+
+    return 2000;
+  }
+
+  bool handleInput(char c) override {
+    if (c == KEY_UP && _pos > 0) { _pos--; return true; }  // newer
+    if (c == KEY_DOWN) {
+      MsgLogRecord unused;
+      int filled = 0, total = 0;
+      the_mesh.getVisibleMessagePage(_key, 0, &unused, 0, filled, total);
+      if (_pos < total - 1) { _pos++; return true; } // older
+      return true;
+    }
+    if (c == KEY_ENTER) {
+      _task->gotoComposeContactMessage(_contact);
+      return true;
+    }
+    if (c == KEY_CANCEL) return _nav->pop();
+    return false;
+  }
+
+private:
+  NavStack* _nav;
+  UITask* _task;
+  ContactInfo _contact;
+  MsgLogKey _key;
+  int _pos = 0;
+  char _title[32];
 };
 
 // TextFieldWidget on real hardware: rename this node's advert name. Unlike
@@ -782,9 +968,14 @@ public:
     // Absolute time, not elapsed-since math -- msg.timestamp is this
     // device's own receive-time (see MyMesh::onChannelMessageRecv()), so
     // just format it directly rather than subtracting against "now".
+    // On a b/w display DisplayDriver::Color's non-DARK values all render
+    // identically (see that header's own comment) -- a text marker, not
+    // a color, is what actually distinguishes outgoing from received here.
     DateTime dt(msg.timestamp);
     char timebuf[16];
-    snprintf(timebuf, sizeof(timebuf), "%02d:%02d %d %s", dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
+    bool outgoing = (msg.flags & MSG_LOG_FLAG_OUTGOING) != 0;
+    snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
+             dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
     display.setCursor(0, 14);
     display.setColor(DisplayDriver::GREEN);
     display.print(timebuf);
@@ -849,9 +1040,11 @@ private:
 // Sending goes straight through MyMesh::sendChannelMessage() --
 // BaseChatMesh::sendGroupMessage() under the hood, the same primitive
 // CMD_SEND_CHANNEL_TXT_MSG's existing companion-protocol handler already
-// uses. A sent message is NOT added to this device's own message-history
-// log (that store persists received messages only, by design -- see
-// MsgLog.h) -- it will not appear in ChannelMessagesScreen afterward.
+// uses. sendChannelMessage() also appends the sent text to this device's
+// own message-history log (flagged MSG_LOG_FLAG_OUTGOING, same per-source
+// cap as received messages -- see MsgLog.h) and queues it for the
+// companion app to pick up next time it connects, so it shows up in both
+// ChannelMessagesScreen and the Android app.
 class ComposeChannelMessageScreen : public UIScreen {
 public:
   ComposeChannelMessageScreen(NavStack* nav, UITask* task)
@@ -890,7 +1083,15 @@ private:
       return;
     }
 
-    if (the_mesh.sendChannelMessage(self->_channel_idx, trimmed)) {
+    // trimmed is still in PolishFont5x7's local codepage (0x80-0x91) --
+    // TextFieldWidget stores exactly what cycleChar() wrote into _buf.
+    // Convert back to real UTF-8 before this leaves the device: the mesh
+    // wire format and MsgLog persistence both expect UTF-8, and every other
+    // MeshCore client (e.g. the Android companion app) can only decode that.
+    char utf8[sizeof(trimmed) * 2];
+    display.translateBlocksToUTF8(utf8, trimmed, sizeof(utf8));
+
+    if (the_mesh.sendChannelMessage(self->_channel_idx, utf8)) {
       self->_task->showAlert(T(Str::MESSAGE_SENT), 1000);
       self->_nav->pop();
     } else {
@@ -1287,8 +1488,10 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
   dummy = new DummyScreen(this);
 
-  contact_detail = new ContactDetailScreen(&_nav);
+  contact_detail = new ContactDetailScreen(&_nav, this);
   contact_list = new ContactListScreen(&_nav, (ContactDetailScreen*)contact_detail, &rtc_clock);
+  contact_messages = new ContactMessagesScreen(&_nav, this);
+  compose_contact_message = new ComposeContactMessageScreen(&_nav, this);
   channel_messages = new ChannelMessagesScreen(&_nav, this);
   compose_channel_message = new ComposeChannelMessageScreen(&_nav, this);
   add_hashtag_channel = new AddHashtagChannelScreen(&_nav, this);
@@ -1438,6 +1641,16 @@ void UITask::gotoAddHashtagChannel() {
 void UITask::gotoComposeChannelMessage(uint8_t channel_idx) {
   ((ComposeChannelMessageScreen *) compose_channel_message)->reset(channel_idx);   // always start blank, not a stale attempt
   _nav.push(compose_channel_message);
+}
+
+void UITask::gotoComposeContactMessage(const ContactInfo& recipient) {
+  ((ComposeContactMessageScreen *) compose_contact_message)->reset(recipient);   // always start blank, not a stale attempt
+  _nav.push(compose_contact_message);
+}
+
+void UITask::gotoContactMessages(const ContactInfo& contact) {
+  ((ContactMessagesScreen *) contact_messages)->setContact(contact, MyMesh::makeContactMsgLogKey(contact));
+  _nav.push(contact_messages);
 }
 
 void UITask::gotoFontTest() {   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct

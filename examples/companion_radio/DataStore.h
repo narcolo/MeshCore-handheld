@@ -94,17 +94,18 @@ public:
   uint32_t getStorageTotalKb() const;
 
 #ifdef ENABLE_MESSAGE_HISTORY
-  // Persists one received message (contact direct or channel) -- never
-  // sent messages, see MsgLog.h. Assigns a fresh monotonic record_id
-  // (consumed even if the write itself then fails -- a failed append
-  // simply leaves that id unassociated with any record) and returns it via
-  // out_record_id; callers must proceed with a 0 sentinel id if this
-  // returns false, exactly as if persistence didn't exist -- live message
-  // delivery must never depend on flash succeeding.
+  // Persists one message, received OR sent (see MSG_LOG_FLAG_OUTGOING in
+  // MsgLog.h -- a later addition; the original design was received-only).
+  // Assigns a fresh monotonic record_id (consumed even if the write
+  // itself then fails -- a failed append simply leaves that id
+  // unassociated with any record) and returns it via out_record_id;
+  // callers must proceed with a 0 sentinel id if this returns false,
+  // exactly as if persistence didn't exist -- live message delivery must
+  // never depend on flash succeeding.
   bool appendMessage(const MsgLogKey& key, uint32_t timestamp, uint8_t path_len,
                       uint8_t txt_type, int8_t snr, const uint8_t* extra, uint8_t extra_len,
                       const char* origin, const char* text, uint8_t text_len,
-                      uint64_t& out_record_id);
+                      bool outgoing, uint64_t& out_record_id);
 
   // One scan, returns both the requested page AND the total visible count
   // from the same snapshot. Ordered by record_id descending (receive

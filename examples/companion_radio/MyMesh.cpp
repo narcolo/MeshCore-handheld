@@ -426,45 +426,32 @@ ContactInfo*  MyMesh::processAck(const uint8_t *data) {
   return checkConnectionsAck(data);
 }
 
-void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packet *pkt,
-                          uint32_t sender_timestamp, const uint8_t *extra, int extra_len, const char *text) {
+// Builds the RESP_CODE_CONTACT_MSG_RECV(_V3) frame and queues it for the
+// companion app to pick up via CMD_SYNC_NEXT_MESSAGE -- shared by both a
+// genuinely-received contact message (queueMessage()) and a message this
+// device itself just composed and sent (sendContactMessage(), ui-handheld
+// only). Shared, portable-scope, NOT gated by ENABLE_MESSAGE_HISTORY --
+// this is the pre-existing app-sync mechanism every companion-radio
+// variant needs, just factored out of queueMessage() rather than
+// duplicated. Does NOT touch the on-device "new message" UI notification
+// -- that's specifically for messages arriving from the mesh, not for
+// confirming your own send.
+void MyMesh::queueContactMessageForAppSync(const uint8_t pub_key[], uint8_t path_len, int8_t snr, uint8_t txt_type,
+                                            uint32_t app_timestamp, const uint8_t* extra, int extra_len, const char* text) {
   int i = 0;
   if (app_target_ver >= 3) {
     out_frame[i++] = RESP_CODE_CONTACT_MSG_RECV_V3;
-    out_frame[i++] = (int8_t)(pkt->getSNR() * 4);
+    out_frame[i++] = snr;
     out_frame[i++] = 0; // reserved1
     out_frame[i++] = 0; // reserved2
   } else {
     out_frame[i++] = RESP_CODE_CONTACT_MSG_RECV;
   }
-  memcpy(&out_frame[i], from.id.pub_key, 6);
+  memcpy(&out_frame[i], pub_key, 6);
   i += 6; // just 6-byte prefix
-  uint8_t path_len = out_frame[i++] = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
-
-#ifdef ENABLE_MESSAGE_HISTORY
-  {
-    // CLI data is stored in the same uniform record/key scheme as
-    // ordinary contact messages -- filtered out only inside
-    // getVisibleMessagePage(), not at the write path, so it isn't a
-    // second store with its own drift risk.
-    //
-    // Uses this device's own receive-time, not the sender-embedded
-    // 'sender_timestamp' -- same reasoning as onChannelMessageRecv():
-    // this handheld's RTC may never be time-synced (no GPS), so an age
-    // computed against a remote clock can go negative/nonsensical the
-    // moment the two clocks disagree.
-    uint64_t record_id; // currently unused beyond persistence -- Part C
-                        // wires this into BLE pending-sync tracking.
-    uint8_t text_len = (uint8_t)strlen(text);
-    if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
-    _store->appendMessage(makeContactMsgLogKey(from), getRTCClock()->getCurrentTime(), path_len, txt_type,
-                           (int8_t)(pkt->getSNR() * 4), extra, (uint8_t)extra_len,
-                           from.name, text, text_len, record_id);
-  }
-#endif
-
+  out_frame[i++] = path_len;
   out_frame[i++] = txt_type;
-  memcpy(&out_frame[i], &sender_timestamp, 4);
+  memcpy(&out_frame[i], &app_timestamp, 4);
   i += 4;
   if (extra_len > 0) {
     memcpy(&out_frame[i], extra, extra_len);
@@ -483,6 +470,36 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
     frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
     _serial->writeFrame(frame, 1);
   }
+}
+
+void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packet *pkt,
+                          uint32_t sender_timestamp, const uint8_t *extra, int extra_len, const char *text) {
+  uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+  int8_t snr = (int8_t)(pkt->getSNR() * 4);
+
+#ifdef ENABLE_MESSAGE_HISTORY
+  {
+    // CLI data is stored in the same uniform record/key scheme as
+    // ordinary contact messages -- filtered out only inside
+    // getVisibleMessagePage(), not at the write path, so it isn't a
+    // second store with its own drift risk.
+    //
+    // Uses this device's own receive-time, not the sender-embedded
+    // 'sender_timestamp' -- same reasoning as onChannelMessageRecv():
+    // this handheld's RTC may never be time-synced (no GPS), so an age
+    // computed against a remote clock can go negative/nonsensical the
+    // moment the two clocks disagree.
+    uint64_t record_id; // currently unused beyond persistence -- Part C
+                        // wires this into BLE pending-sync tracking.
+    uint8_t text_len = (uint8_t)strlen(text);
+    if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
+    _store->appendMessage(makeContactMsgLogKey(from), getRTCClock()->getCurrentTime(), path_len, txt_type,
+                           snr, extra, (uint8_t)extra_len,
+                           from.name, text, text_len, /*outgoing=*/false, record_id);
+  }
+#endif
+
+  queueContactMessageForAppSync(from.id.pub_key, path_len, snr, txt_type, sender_timestamp, extra, extra_len, text);
 
 #ifdef DISPLAY_CLASS
   // we only want to show text messages on display, not cli data
@@ -562,21 +579,54 @@ void MyMesh::onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uin
   queueMessage(from, TXT_TYPE_SIGNED_PLAIN, pkt, sender_timestamp, sender_prefix, 4, text);
 }
 
-void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp,
-                                  const char *text) {
+// Builds the RESP_CODE_CHANNEL_MSG_RECV(_V3) frame and queues it for the
+// companion app to pick up via CMD_SYNC_NEXT_MESSAGE -- shared by both a
+// genuinely-received channel message (onChannelMessageRecv()) and a
+// message this device itself just composed and sent
+// (sendChannelMessage()), so an app that reconnects later learns about
+// this device's own outgoing messages too, not just incoming ones (this
+// is the same offline_queue/CMD_SYNC_NEXT_MESSAGE pipeline, which already
+// drains regardless of when the app happens to connect). Deliberately
+// does NOT touch the on-device "new message" UI notification -- that's
+// specifically for messages arriving from the mesh, not for confirming
+// your own send, which already gets its own alert from the compose
+// screen.
+void MyMesh::queueChannelMessageForAppSync(uint8_t channel_idx, uint8_t path_len, int8_t snr,
+                                            uint32_t app_timestamp, const char* text) {
   int i = 0;
   if (app_target_ver >= 3) {
     out_frame[i++] = RESP_CODE_CHANNEL_MSG_RECV_V3;
-    out_frame[i++] = (int8_t)(pkt->getSNR() * 4);
+    out_frame[i++] = snr;
     out_frame[i++] = 0; // reserved1
     out_frame[i++] = 0; // reserved2
   } else {
     out_frame[i++] = RESP_CODE_CHANNEL_MSG_RECV;
   }
-
-  uint8_t channel_idx = findChannelIdx(channel);
   out_frame[i++] = channel_idx;
-  uint8_t path_len = out_frame[i++] = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+  out_frame[i++] = path_len;
+  out_frame[i++] = TXT_TYPE_PLAIN;
+  memcpy(&out_frame[i], &app_timestamp, 4);
+  i += 4;
+  int tlen = strlen(text); // TODO: UTF-8 ??
+  if (i + tlen > MAX_FRAME_SIZE) {
+    tlen = MAX_FRAME_SIZE - i;
+  }
+  memcpy(&out_frame[i], text, tlen);
+  i += tlen;
+  addToOfflineQueue(out_frame, i);
+
+  if (_serial->isConnected()) {
+    uint8_t frame[1];
+    frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
+    _serial->writeFrame(frame, 1);
+  }
+}
+
+void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp,
+                                  const char *text) {
+  uint8_t channel_idx = findChannelIdx(channel);
+  uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+  int8_t snr = (int8_t)(pkt->getSNR() * 4);
 
   ChannelDetails channel_details;
   bool has_channel_details = getChannel(channel_idx, channel_details);
@@ -597,8 +647,8 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
     uint8_t text_len = (uint8_t)strlen(text);
     if (text_len > MSG_LOG_TEXT_LEN) text_len = MSG_LOG_TEXT_LEN;
     _store->appendMessage(makeChannelMsgLogKey(channel_details), getRTCClock()->getCurrentTime(),
-                           path_len, TXT_TYPE_PLAIN, (int8_t)(pkt->getSNR() * 4), nullptr, 0,
-                           channel_details.name, text, text_len, record_id);
+                           path_len, TXT_TYPE_PLAIN, snr, nullptr, 0,
+                           channel_details.name, text, text_len, /*outgoing=*/false, record_id);
     // appendMessage() failing (store full/corrupt/unavailable) is not
     // reported here -- live delivery must never depend on flash
     // succeeding; the rest of this function proceeds identically either
@@ -606,22 +656,9 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   }
 #endif
 
-  out_frame[i++] = TXT_TYPE_PLAIN;
-  memcpy(&out_frame[i], &timestamp, 4);
-  i += 4;
-  int tlen = strlen(text); // TODO: UTF-8 ??
-  if (i + tlen > MAX_FRAME_SIZE) {
-    tlen = MAX_FRAME_SIZE - i;
-  }
-  memcpy(&out_frame[i], text, tlen);
-  i += tlen;
-  addToOfflineQueue(out_frame, i);
+  queueChannelMessageForAppSync(channel_idx, path_len, snr, timestamp, text);
 
-  if (_serial->isConnected()) {
-    uint8_t frame[1];
-    frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
-    _serial->writeFrame(frame, 1);
-  } else {
+  if (!_serial->isConnected()) {
 #ifdef DISPLAY_CLASS
     if (_ui) _ui->notify(UIEventType::channelMessage);
 #endif

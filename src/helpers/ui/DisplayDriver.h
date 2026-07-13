@@ -52,11 +52,23 @@ public:
         dest[j++] = c;  // ASCII printable
       } else if (c >= 0x80) {
         dest[j++] = '\xDB';  // CP437 full block █
-        while (src[i+1] && (src[i+1] & 0xC0) == 0x80) 
+        while (src[i+1] && (src[i+1] & 0xC0) == 0x80)
           i++;  // skip UTF-8 continuation bytes
       }
     }
     dest[j] = 0;
+  }
+
+  // inverse of translateUTF8ToBlocks(): convert this display's local
+  // single-byte glyph codepage (if any) back to real UTF-8, so text a user
+  // typed on-device can be sent over the mesh / persisted where other
+  // clients need to decode it. Default: this driver has no codepage above
+  // ASCII, so pass through unchanged.
+  virtual void translateBlocksToUTF8(char* dest, const char* src, size_t dest_size) {
+    size_t n = strlen(src);
+    if (n >= dest_size) n = dest_size - 1;
+    memcpy(dest, src, n);
+    dest[n] = 0;
   }
   
   // draw text with ellipsis if it exceeds max_width

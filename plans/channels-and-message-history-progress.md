@@ -49,11 +49,52 @@ ENTER inside `ChannelMessagesScreen`; sends via
 `MyMesh::sendChannelMessage()`, the same `BaseChatMesh::
 sendGroupMessage()` primitive the existing `CMD_SEND_CHANNEL_TXT_MSG`
 companion-protocol handler already uses. **Confirmed on real hardware**:
-typed and sent a message from the device itself. Sent messages are
-deliberately NOT added to this device's own message-history log (the
-store persists received messages only, by design), so a sent message
-will not appear in this device's own `ChannelMessagesScreen` afterward —
-worth knowing if that surprises anyone testing this.
+typed and sent a message from the device itself.
+
+**Contact message compose/send + browse, and outgoing-message storage
+unification, hardware-confirmed (2026-07-13).** Added
+`MyMesh::sendContactMessage()` (mirrors `sendChannelMessage()`, no text
+prefix since `sendMessage()`'s pairing already carries identity) and
+`ComposeContactMessageScreen`, reachable via a new `ContactMessagesScreen`
+(mirrors `ChannelMessagesScreen`, keyed by the contact's raw `pub_key`)
+that now sits between `ContactDetailScreen` and compose — closing the gap
+this file used to list as "Contact-message UI — not added." Per an
+explicit design decision, a sent message (channel or contact) is now
+appended to the SAME per-source message-history log as received ones,
+marked with a new `MSG_LOG_FLAG_OUTGOING` bit and sharing the same
+per-source cap of 20 — reversing this file's earlier "sent messages are
+deliberately NOT added" note. Reuses the pre-existing `offline_queue`/
+`CMD_SYNC_NEXT_MESSAGE` app-sync pipeline (`queueChannelMessageForAppSync()`
+/`queueContactMessageForAppSync()`, extracted from the receive-path
+handlers as shared helpers) so a message sent while the phone is
+disconnected still reaches the companion app once it reconnects and
+polls — without needing to touch the Android app itself, since it
+already understands the existing `RESP_CODE_CHANNEL_MSG_RECV`/
+`RESP_CODE_CONTACT_MSG_RECV` wire frames.
+
+**Bug found and fixed while wiring this**: the new app-sync helpers were
+initially declared behind `#ifdef ENABLE_MESSAGE_HISTORY` in `MyMesh.h` —
+would have broken (or silently regressed) companion-app message delivery
+on every non-`ENABLE_MESSAGE_HISTORY` companion-radio variant. Caught
+before hardware testing by re-inspecting the gating, fixed by making both
+helpers unconditional (they're shared, portable-scope functionality, not
+part of the message-history feature), and re-verified via `pio run` on
+`Heltec_mesh_solar_companion_radio_ble` and `Station_G3_ESP32_companion_radio_ble`
+— RAM usage matched their pre-existing baselines exactly.
+
+**Bug found and fixed via hardware testing**: Polish diacritics typed
+in `TextFieldWidget` (`Charset::FULL`) are stored as PolishFont5x7's
+private single-byte codepage (0x80-0x91), not UTF-8 — sending that buffer
+directly over the mesh produced mojibake ("Cześć" → "Cze??") on the
+Android companion app. Fixed by adding `DisplayDriver::
+translateBlocksToUTF8()` (inverse of the existing `translateUTF8ToBlocks()`),
+overridden in `PolishSSD1306Display` with the reverse of its own decode
+table, called on the composed text in both compose screens' `doSend()`
+right before it reaches `sendChannelMessage()`/`sendContactMessage()`.
+**Confirmed on real hardware**: Polish text sent from the device now
+displays correctly on another node's Android companion app, and received
+messages/contact browsing/compose-and-send all confirmed working
+end-to-end.
 
 ## Done
 
@@ -224,8 +265,8 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
   sender-embedded timestamp — see the timestamp-bug fix above.
 - **UI**: `ChannelMessagesScreen` (ui-handheld) reads from
   `getVisibleMessagePage()` directly, replacing the earlier RAM-only ring
-  buffer entirely. No contact-message UI ("View messages" on
-  `ContactDetailScreen`, per Part D) was added — channel messages only.
+  buffer entirely. `ContactMessagesScreen` (added later, see below) reads
+  the same way for contacts.
 - **Fixed a real stack-overflow risk while building this**: the read
   path's local "collect every match, sort" buffer
   (`MsgLogRecord matches[MSG_LOG_SLOT_COUNT]`) is ~6 KiB — too large for
@@ -257,10 +298,62 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
 - New `Lang.h`/`Lang_EN.h`/`Lang_PL.h` entries: `COMPOSE_TITLE`,
   `FIELD_MESSAGE`, `ACTION_SEND`, `ENTER_A_MESSAGE`, `MESSAGE_SENT`,
   `SEND_FAILED`.
-- Sent messages are NOT persisted into the message-history store
-  (matches the plan's explicit "received messages only" scope for
-  Part B) — sending something does not make it appear in this device's
-  own `ChannelMessagesScreen` afterward.
+- Superseded by the outgoing-message-storage unification below: a sent
+  message is now persisted into the same message-history store as
+  received ones (`MSG_LOG_FLAG_OUTGOING`), and does appear in
+  `ChannelMessagesScreen`/`ContactMessagesScreen` afterward (with a `> `
+  marker distinguishing it from received messages, since a b/w display
+  can't use color for this).
+
+### Contact message compose/send + browse, and outgoing-message storage
+### unification (not in the original plan doc)
+- `MSG_LOG_FLAG_OUTGOING` (`MsgLog.h`) marks a locally-composed/sent
+  message; `DataStore::appendMessage()` takes a new `bool outgoing`
+  parameter setting this bit. Per explicit design decision, outgoing
+  messages share the exact same per-source ring/cap as received ones
+  (not a separate store), so history is now consolidated into one
+  conversation view.
+- `MyMesh::sendChannelMessage()`/`sendContactMessage()` both now: send
+  via the existing `BaseChatMesh` primitive, append the sent text to
+  `MsgLog` with `outgoing=true`, and queue it via
+  `queueChannelMessageForAppSync()`/`queueContactMessageForAppSync()` —
+  shared helpers extracted out of `onChannelMessageRecv()`/`queueMessage()`
+  reusing the pre-existing `offline_queue`/`CMD_SYNC_NEXT_MESSAGE`
+  mechanism, so a sent message reaches the companion app on its next
+  connect even if it was offline at send time. These helpers are
+  deliberately NOT gated behind `ENABLE_MESSAGE_HISTORY` (see the bug
+  note above) — they're portable-scope, needed by every companion-radio
+  variant regardless of whether message history is enabled.
+- `MyMesh::sendContactMessage(recipient, text)`: thin facade over
+  `BaseChatMesh::sendMessage()`, no text prefix (unlike the channel path,
+  direct-message identity comes from the encrypted pairing itself, not a
+  `"Name: "` string).
+- `ContactMessagesScreen` (ui-handheld): mirrors `ChannelMessagesScreen`
+  exactly, keyed by `MyMesh::makeContactMsgLogKey()`. `ContactDetailScreen`'s
+  `KEY_ENTER` now opens this screen (previously went straight to compose);
+  `ContactMessagesScreen`'s own `KEY_ENTER` reaches
+  `ComposeContactMessageScreen` — mirrors the channel-side
+  list→messages→compose nesting exactly.
+- `ComposeContactMessageScreen` (ui-handheld): `TextFieldWidget` +
+  Send/Cancel, holds a `ContactInfo` by value (copied at selection time,
+  not re-looked-up by index — contacts don't have channels' "stable slot"
+  guarantee).
+
+### Outgoing text UTF-8 transcoding fix (found via hardware testing)
+- `TextFieldWidget` (`Charset::FULL`) stores typed Polish letters as
+  PolishFont5x7's private single-byte codepage (0x80-0x91), not UTF-8 —
+  sending that buffer as-is over the mesh produced mojibake on receiving
+  MeshCore clients (confirmed: "Cześć" arrived as "Cze??" in the Android
+  companion app).
+- Added `DisplayDriver::translateBlocksToUTF8()` (base: passthrough) and
+  overrode it in `PolishSSD1306Display` with the exact inverse of its
+  existing `translateUTF8ToBlocks()` decode table (single codepage byte →
+  its two-byte UTF-8 sequence; any other high byte, e.g. a stray `0x7F`
+  block placeholder, maps to `'?'` since the original UTF-8 it may have
+  replaced is unrecoverable).
+- Both compose screens' `doSend()` now convert the trimmed typed buffer
+  through this before it reaches `sendChannelMessage()`/
+  `sendContactMessage()`.
 
 ## Known gaps / explicitly deferred
 
@@ -283,10 +376,6 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
   this is why the message-history file-I/O layer (header validation,
   3-phase write, eviction selection) has no fault-injected unit tests,
   only the pure record-format logic in `MsgLog.cpp` does.
-- **Contact-message UI** ("View messages" on `ContactDetailScreen`, Part
-  D) — not added. Contact messages ARE persisted (`queueMessage()` calls
-  `appendMessage()` for all three `TXT_TYPE_*`s), just not yet browsable
-  on-device the way channel messages now are.
 - **Preference-recovery state machine** (`PrefsLoadResult`,
   `_prefs_load_degraded`/`_prefs_reset_reboot_pending`, `CMD_RESET_PREFS`,
   the `FIRMWARE_VER_CODE`/byte-82 platform capability guard,
@@ -318,10 +407,11 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
 4. Part C's transport completion work (`writeFrameChecked()`/
    `tryEnqueue()`/completion FIFO, wiring `record_id` into BLE
    pending-sync) — self-contained, no dependency on the contested
-   preference state machine.
-5. A minimal "View messages" contact-message UI (Part D) — the storage
-   already persists contact messages, only the on-device browse screen
-   is missing.
-6. Resolve the platform-capability guard and identity-recovery status
+   preference state machine. Note: the app-sync *reachability* half of
+   this (outgoing messages showing up in the companion app after
+   reconnect) is now covered by reusing `offline_queue`; what's still
+   missing is Part C's own completion-tracking/retry machinery around
+   `record_id`.
+5. Resolve the platform-capability guard and identity-recovery status
    for preferences (critique round 36), then implement the reset state
    machine.

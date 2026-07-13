@@ -29,7 +29,16 @@
 #define MSG_LOG_TYPE_CONTACT 1
 
 #define MSG_LOG_FLAG_PENDING_SYNC 0x01
-#define MSG_LOG_KNOWN_FLAGS       0x01
+// Set for a message this device itself composed and sent, as opposed to
+// one it received from the mesh -- lets a UI distinguish "You: ..." from
+// the sender/channel's own name when rendering a unified sent+received
+// conversation view. Not part of the original plan (which scoped this
+// store to received messages only); added when on-device compose/send
+// was introduced. Safe to add here specifically because `flags` is
+// deliberately excluded from the CRC32 (see encode/decode below) -- no
+// existing on-disk record's checksum is affected by this new bit.
+#define MSG_LOG_FLAG_OUTGOING     0x02
+#define MSG_LOG_KNOWN_FLAGS       (MSG_LOG_FLAG_PENDING_SYNC | MSG_LOG_FLAG_OUTGOING)
 
 // Slot count for the whole message-history file (all sources combined) --
 // an explicit product decision, not yet confirmed against real on-hardware
@@ -74,7 +83,7 @@ struct MsgLogRecord {
   uint8_t origin_len;
   uint8_t text_len;
   char text[MSG_LOG_TEXT_LEN];        // NOT guaranteed null-terminated beyond text_len
-  uint8_t flags;                      // bit0 = MSG_LOG_FLAG_PENDING_SYNC; NOT covered by CRC32
+  uint8_t flags;                      // bit0 = PENDING_SYNC, bit1 = OUTGOING; NOT covered by CRC32
 };
 
 // Standard CRC-32/ISO-HDLC (zlib/PKZIP parameters): poly 0xEDB88320

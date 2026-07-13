@@ -23,6 +23,8 @@
 #include "../NodePrefs.h"
 #include "Nav.h"
 
+struct ContactInfo;
+
 class UITask : public AbstractUITask {
   DisplayDriver* _display;
   SensorManager* _sensors;
@@ -57,6 +59,8 @@ class UITask : public AbstractUITask {
   UIScreen* contacts_menu;
   UIScreen* contact_list;
   UIScreen* contact_detail;
+  UIScreen* contact_messages;
+  UIScreen* compose_contact_message;
   UIScreen* channel_list;
   UIScreen* channel_messages;
   UIScreen* compose_channel_message;
@@ -97,6 +101,8 @@ public:
   void gotoRenameNode();
   void gotoAddHashtagChannel();
   void gotoComposeChannelMessage(uint8_t channel_idx);
+  void gotoComposeContactMessage(const ContactInfo& recipient);
+  void gotoContactMessages(const ContactInfo& contact);
   void gotoFontTest();   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
   void showAlert(const char* text, int duration_millis);
   int  getMsgCount() const { return _msgcount; }
