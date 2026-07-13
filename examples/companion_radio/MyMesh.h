@@ -84,6 +84,22 @@ struct AdvertPath {
   uint8_t path[MAX_PATH_SIZE];
 };
 
+// In-RAM-only recent-activity log for channel messages, so an on-device UI
+// can browse "what's been said on this channel" instead of only a single
+// transient notification. NOT persisted to flash (that's the much larger
+// durable message-history store this is deliberately not building yet) --
+// a reboot, or just enough channel traffic to wrap the ring, loses older
+// entries. Sized as a single shared ring across all channels (not one
+// buffer per channel slot) to keep the RAM cost fixed regardless of how
+// many of MAX_GROUP_CHANNELS are populated.
+#define MAX_CHANNEL_MSG_LOG   32
+struct ChannelMsgEntry {
+  uint8_t channel_idx;
+  uint8_t path_len;
+  uint32_t timestamp;
+  char text[80];
+};
+
 class MyMesh : public BaseChatMesh, public DataStoreHost {
 public:
   MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store, AbstractUITask* ui=NULL);
@@ -166,6 +182,63 @@ protected:
 public:
   void savePrefs() { _store->savePrefs(_prefs, sensors.node_lat, sensors.node_lon); }
 
+  // Shared by CMD_SET_CHANNEL and AddHashtagChannelScreen (ui-handheld) --
+  // exactly one place mutates a channel slot and persists it, with the same
+  // snapshot-before/restore-on-failure behavior for both callers, so a
+  // failed saveChannels() never leaves a half-applied change live in RAM
+  // while reporting failure over the wire/UI. A plain bool can't tell a bad
+  // index apart from a failed save, and callers need to report those two
+  // cases differently (ERR_CODE_NOT_FOUND vs ERR_CODE_FILE_IO_ERROR).
+  enum class SetChannelResult { OK, BAD_INDEX, SAVE_FAILED };
+
+  SetChannelResult setChannelAndSave(uint8_t idx, const ChannelDetails& details) {
+    ChannelDetails snapshot;
+    bool hadSnapshot = getChannel(idx, snapshot);
+    if (!setChannel(idx, details)) return SetChannelResult::BAD_INDEX;
+    if (saveChannels()) return SetChannelResult::OK;
+    if (hadSnapshot) setChannel(idx, snapshot); // roll back the in-RAM mutation
+    return SetChannelResult::SAVE_FAILED;
+  }
+
+  // Appends to the shared channel-message ring log (see ChannelMsgEntry's
+  // comment above). Called from onChannelMessageRecv() once channel_idx is
+  // already known there.
+  void logChannelMessage(uint8_t channel_idx, uint8_t path_len, uint32_t timestamp, const char* text) {
+    _channel_msg_log_head = (_channel_msg_log_head + 1) % MAX_CHANNEL_MSG_LOG;
+    if (_channel_msg_log_count < MAX_CHANNEL_MSG_LOG) _channel_msg_log_count++;
+    ChannelMsgEntry* e = &_channel_msg_log[_channel_msg_log_head];
+    e->channel_idx = channel_idx;
+    e->path_len = path_len;
+    e->timestamp = timestamp;
+    StrHelper::strncpy(e->text, text, sizeof(e->text));
+  }
+
+  // Fills 'out' with the n-th newest (n=0 is most recent) logged message for
+  // this channel_idx. Returns false once n runs past however many are
+  // actually stored for this channel (ring wraparound may have evicted
+  // older ones, or this channel simply hasn't received n+1 messages yet).
+  bool getChannelMessage(uint8_t channel_idx, int n, ChannelMsgEntry& out) const {
+    int seen = 0;
+    for (int i = 0; i < _channel_msg_log_count; i++) {
+      int idx = (_channel_msg_log_head - i + MAX_CHANNEL_MSG_LOG) % MAX_CHANNEL_MSG_LOG;
+      const ChannelMsgEntry* e = &_channel_msg_log[idx];
+      if (e->channel_idx != channel_idx) continue;
+      if (seen == n) { out = *e; return true; }
+      seen++;
+    }
+    return false;
+  }
+
+  // How many currently-logged messages belong to this channel_idx (bounded
+  // by MAX_CHANNEL_MSG_LOG overall, not per-channel).
+  int countChannelMessages(uint8_t channel_idx) const {
+    int n = 0;
+    for (int i = 0; i < _channel_msg_log_count; i++) {
+      if (_channel_msg_log[i].channel_idx == channel_idx) n++;
+    }
+    return n;
+  }
+
 #if ENV_INCLUDE_GPS == 1
   void applyGpsPrefs() {
     sensors.setSettingValue("gps", _prefs.gps_enabled ? "1" : "0");
@@ -200,11 +273,14 @@ private:
   bool isValidClientRepeatFreq(uint32_t f) const;
 
   // helpers, short-cuts
-  void saveChannels() { _store->saveChannels(this); }
+  bool saveChannels() { return _store->saveChannels(this); }
   void saveContacts();
 
   DataStore* _store;
   NodePrefs _prefs;
+  ChannelMsgEntry _channel_msg_log[MAX_CHANNEL_MSG_LOG];
+  int _channel_msg_log_head = -1;
+  int _channel_msg_log_count = 0;
   uint32_t pending_login;
   uint32_t pending_status;
   uint32_t pending_telemetry, pending_discovery;   // pending _TELEMETRY_REQ

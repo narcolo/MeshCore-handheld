@@ -555,6 +555,15 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   out_frame[i++] = channel_idx;
   uint8_t path_len = out_frame[i++] = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
 
+  // Use this device's own receive-time, not the sender-embedded 'timestamp'
+  // (decoded straight from the packet payload in BaseChatMesh::
+  // onGroupDataRecv() -- the sender's clock, not ours). Displaying an age
+  // computed against a remote clock breaks the moment the two clocks
+  // disagree (e.g. this handheld's RTC never got time-synced, since this
+  // build has no GPS) -- matches MsgPreviewScreen::addPreview()'s existing
+  // convention of stamping local receipt time for the same reason.
+  logChannelMessage(channel_idx, path_len, getRTCClock()->getCurrentTime(), text);
+
   out_frame[i++] = TXT_TYPE_PLAIN;
   memcpy(&out_frame[i], &timestamp, 4);
   i += 4;
@@ -1703,11 +1712,15 @@ void MyMesh::handleCmdFrame(size_t len) {
     StrHelper::strncpy(channel.name, (char *)&cmd_frame[2], 32);
     memset(channel.channel.secret, 0, sizeof(channel.channel.secret));
     memcpy(channel.channel.secret, &cmd_frame[2 + 32], 16); // NOTE: only 128-bit supported
-    if (setChannel(channel_idx, channel)) {
-      saveChannels();
+    SetChannelResult result = setChannelAndSave(channel_idx, channel);
+    if (result == SetChannelResult::OK) {
       writeOKFrame();
-    } else {
+    } else if (result == SetChannelResult::BAD_INDEX) {
       writeErrFrame(ERR_CODE_NOT_FOUND); // bad channel_idx
+    } else {
+      // SAVE_FAILED: the in-RAM slot has already been rolled back to its
+      // pre-attempt state, so this is a plain failure, not partial success.
+      writeErrFrame(ERR_CODE_FILE_IO_ERROR);
     }
   } else if (cmd_frame[0] == CMD_SIGN_START) {
     out_frame[0] = RESP_CODE_SIGN_START;
@@ -2038,8 +2051,14 @@ void MyMesh::checkCLIRescueCmd() {
         _store->saveMainIdentity(self_id);
         savePrefs();
         saveContacts();
-        saveChannels();
-        Serial.println("  > erase and rebuild done");
+        // formatFileSystem() already wiped any prior on-disk/in-RAM state
+        // here, so there's nothing to roll back on failure -- just report
+        // it honestly instead of unconditionally claiming success.
+        if (saveChannels()) {
+          Serial.println("  > erase and rebuild done");
+        } else {
+          Serial.println("  Error: rebuild failed to save channels");
+        }
       } else {
         Serial.println("  Error: erase failed");
       }

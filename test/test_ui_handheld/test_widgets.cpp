@@ -202,6 +202,41 @@ TEST(FormScreen, FocusSkipsNonFocusableLabelRows) {
   EXPECT_FALSE(v2);
 }
 
+// ---------------------------------------------------------------------------
+// TextFieldWidget charset modes: FULL (default, incl. Polish glyphs) vs.
+// ASCII_ONLY (for fields whose bytes get treated as real UTF-8/ASCII
+// elsewhere, e.g. a hashtag channel name that gets sha256()'d).
+// ---------------------------------------------------------------------------
+
+TEST(TextFieldWidgetCharset, AsciiOnlyCharsetContainsNoByteAbove0x7F) {
+  char buf[8] = "";
+  TextFieldWidget f("Tag", buf, sizeof(buf), Charset::ASCII_ONLY);
+  f.handleInput(KEY_ENTER);
+  // Cycle through the entire ASCII_ONLY charset via UP and confirm every
+  // value ever written into the buffer stays within plain ASCII.
+  const char* set = TextFieldWidget::asciiOnlyCharset();
+  for (size_t i = 0; i < strlen(set); i++) {
+    f.handleInput(KEY_UP);
+    EXPECT_LT((unsigned char)buf[0], 0x80) << "index " << i << " produced byte 0x"
+                                            << std::hex << (int)(unsigned char)buf[0];
+  }
+}
+
+TEST(TextFieldWidgetCharset, DefaultModeStillUsesFullCharsetWithPolishGlyphs) {
+  // Regression: the default constructor argument must keep RenameNodeScreen's
+  // existing behavior (Polish glyphs reachable) unchanged.
+  char buf[8] = "";
+  TextFieldWidget f("Name", buf, sizeof(buf));  // no charset arg -> Charset::FULL
+  f.handleInput(KEY_ENTER);
+  bool sawHighByte = false;
+  const char* set = TextFieldWidget::fullCharset();
+  for (size_t i = 0; i < strlen(set); i++) {
+    f.handleInput(KEY_UP);
+    if ((unsigned char)buf[0] >= 0x80) sawHighByte = true;
+  }
+  EXPECT_TRUE(sawHighByte) << "FULL charset should still reach a Polish glyph byte";
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

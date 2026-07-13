@@ -53,6 +53,11 @@ void DataStore::begin() {
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   _ContactsChannelsTotalBlocks = _getContactsChannelsFS()->_getFS()->cfg->block_count;
+  // A stale "/channels2.tmp" left over from an attempt interrupted before
+  // its rename() ever ran is never itself the source of truth -- the
+  // canonical /channels2 file is untouched in that case (see saveChannels()
+  // above), so the temp file is safe to discard unconditionally on boot.
+  _getContactsChannelsFS()->remove("/channels2.tmp");
   checkAdvBlobFile();
   #if defined(EXTRAFS) || defined(QSPIFLASH)
   migrateToSecondaryFS();
@@ -367,24 +372,91 @@ void DataStore::loadChannels(DataStoreHost* host) {
     }
 }
 
-void DataStore::saveChannels(DataStoreHost* host) {
-  File file = openWrite(_getContactsChannelsFS(), "/channels2");
-  if (file) {
-    uint8_t channel_idx = 0;
-    ChannelDetails ch;
-    uint8_t unused[4];
-    memset(unused, 0, 4);
+// Shared by the write pass and the (NRF52/STM32-only) verify pass below --
+// getChannelForSave() is a pure read of the live in-RAM channel table, so
+// calling it twice in a row from this single-threaded function yields the
+// identical sequence both times, with no need to buffer what was written.
+static bool writeChannelRecords(File& file, DataStoreHost* host) {
+  uint8_t channel_idx = 0;
+  ChannelDetails ch;
+  uint8_t unused[4];
+  memset(unused, 0, 4);
 
-    while (host->getChannelForSave(channel_idx, ch)) {
-      bool success = (file.write(unused, 4) == 4);
-      success = success && (file.write((uint8_t *)ch.name, 32) == 32);
-      success = success && (file.write((uint8_t *)ch.channel.secret, 32) == 32);
+  while (host->getChannelForSave(channel_idx, ch)) {
+    bool success = (file.write(unused, 4) == 4);
+    success = success && (file.write((uint8_t *)ch.name, 32) == 32);
+    success = success && (file.write((uint8_t *)ch.channel.secret, 32) == 32);
 
-      if (!success) break; // write failed
-      channel_idx++;
-    }
-    file.close();
+    if (!success) return false; // write failed
+    channel_idx++;
   }
+  return true;
+}
+
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+// Verify by content, not size alone -- re-derive the same record sequence
+// from the host and compare every byte against what was actually read back
+// from the reopened temp file, so a full-length wrong write (not just a
+// truncated one) is caught too.
+static bool verifyChannelRecords(File& file, DataStoreHost* host) {
+  uint8_t channel_idx = 0;
+  ChannelDetails ch;
+  uint8_t expectUnused[4];
+  memset(expectUnused, 0, 4);
+  uint8_t readBuf[32];
+
+  while (host->getChannelForSave(channel_idx, ch)) {
+    if (file.read(readBuf, 4) != 4 || memcmp(readBuf, expectUnused, 4) != 0) return false;
+    if (file.read(readBuf, 32) != 32 || memcmp(readBuf, ch.name, 32) != 0) return false;
+    if (file.read(readBuf, 32) != 32 || memcmp(readBuf, ch.channel.secret, 32) != 0) return false;
+    channel_idx++;
+  }
+  // confirm no trailing/extra bytes beyond the expected record sequence
+  uint8_t probe;
+  if (file.read(&probe, 1) != 0) return false;
+  return true;
+}
+#endif
+
+bool DataStore::saveChannels(DataStoreHost* host) {
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  FILESYSTEM* fs = _getContactsChannelsFS();
+  const char* tmpName = "/channels2.tmp";
+
+  fs->remove(tmpName); // clear any stale leftover from a prior interrupted attempt
+  {
+    File file = fs->open(tmpName, FILE_O_WRITE);
+    if (!file) return false;
+    bool ok = writeChannelRecords(file, host);
+    file.close();
+    if (!ok) { fs->remove(tmpName); return false; }
+  }
+  {
+    File file = fs->open(tmpName, FILE_O_READ);
+    if (!file) { fs->remove(tmpName); return false; }
+    bool ok = verifyChannelRecords(file, host);
+    file.close();
+    if (!ok) { fs->remove(tmpName); return false; }
+  }
+  // Only now, with a verified-good temp file, replace the canonical file --
+  // /channels2 is never touched (deleted, truncated, or opened for write)
+  // until this exact point, so any failure above leaves it exactly as it
+  // was before this call.
+  if (!fs->rename(tmpName, "/channels2")) {
+    fs->remove(tmpName);
+    return false;
+  }
+  return true;
+#else
+  // Other platforms keep today's behavior unchanged (delete-then-write, no
+  // atomicity) -- only the platform branch that actually gets hardened
+  // changes here, matching this codebase's existing per-platform pattern.
+  File file = openWrite(_getContactsChannelsFS(), "/channels2");
+  if (!file) return false;
+  bool ok = writeChannelRecords(file, host);
+  file.close();
+  return ok;
+#endif
 }
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)

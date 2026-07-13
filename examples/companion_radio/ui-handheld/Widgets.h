@@ -218,12 +218,21 @@ private:
   int _scroll = 0;
 };
 // ---------------------------------------------------------------------------
+// FULL is the default, existing charset (letters incl. Polish glyphs, digits,
+// punctuation) -- what RenameNodeScreen has always used. ASCII_ONLY exists
+// for fields whose typed bytes get hashed/stored/interpreted elsewhere as
+// real UTF-8 text (e.g. a hashtag channel name) -- PolishFont5x7's 0x80-0x91
+// glyphs are a private single-byte codepage, NOT UTF-8 (see that header), so
+// letting a user pick one into such a field would derive a secret / store a
+// name from bytes no other MeshCore client could reproduce.
+enum class Charset { FULL, ASCII_ONLY };
+
 class TextFieldWidget : public Widget {
 public:
   static const int UNDO_CAP = 32;   // bump if a field needs a longer buffer
 
-  TextFieldWidget(const char* label, char* buf, size_t bufSize)
-    : _row(label), _buf(buf), _bufSize(bufSize) { }
+  TextFieldWidget(const char* label, char* buf, size_t bufSize, Charset charsetMode = Charset::FULL)
+    : _row(label), _buf(buf), _bufSize(bufSize), _charsetMode(charsetMode) { }
 
   void render(DisplayDriver& display, int x, int y, int w, bool focused) override {
     display.setColor(focused ? DisplayDriver::DARK : DisplayDriver::LIGHT);
@@ -281,14 +290,16 @@ public:
     return true;   // swallow everything else while editing (e.g. ignore stray keys)
   }
 
-private:
   // Upper/lowercase base alphabet with each letter's Polish diacritic
   // variant (both cases) interleaved right after it, so cycling from a base
   // letter to its accented form is one UP/DOWN press, not a scan across the
   // whole charset. \x80-\x91 are PolishFont5x7's custom codepoints (see that
   // header) -- NOT UTF-8; must stay single-byte literal escapes here, never
   // literal Polish characters in this source file.
-  static const char* charset() {
+  //
+  // Public (and static) so tests can enumerate each mode's charset directly
+  // without driving a full cycleChar() walk through a widget instance.
+  static const char* fullCharset() {
     return " aA\x80\x81"  // a A a-ogonek A-ogonek
            "bB"
            "cC\x82\x83"   // c C c-acute C-acute
@@ -306,6 +317,17 @@ private:
            "0123456789-_.";
   }
 
+  // Same character set, minus every byte >= 0x80 (the Polish glyphs) -- for
+  // fields whose contents get treated as real UTF-8/ASCII text downstream.
+  static const char* asciiOnlyCharset() {
+    return " aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ0123456789-_.";
+  }
+
+  const char* charset() const {
+    return _charsetMode == Charset::ASCII_ONLY ? asciiOnlyCharset() : fullCharset();
+  }
+
+private:
   // index of the last non-space character, scanning within the editable
   // range (excludes the buffer's final reserved null-terminator slot).
   // -1 if the field is entirely blank.
@@ -332,6 +354,7 @@ private:
   LabelValueRow _row;
   char* _buf;
   size_t _bufSize;
+  Charset _charsetMode;
   char _undo[UNDO_CAP];
   bool _editing = false;
   int _cursor = 0;

@@ -4,6 +4,7 @@
 #include "target.h"
 #include "Nav.h"
 #include "Widgets.h"
+#include "Lang.h"
 #ifdef WIFI_SSID
   #include <WiFi.h>
 #endif
@@ -25,11 +26,13 @@
   #define UI_RECENT_LIST_SIZE 4
 #endif
 
+static const char* pressLabel() {
 #if UI_HAS_JOYSTICK
-  #define PRESS_LABEL "press Enter"
+  return T(Str::PRESS_ENTER);
 #else
-  #define PRESS_LABEL "long press"
+  return T(Str::LONG_PRESS);
 #endif
+}
 
 #include "icons.h"
 
@@ -89,7 +92,6 @@ class HomeScreen : public UIScreen {
 public:
   enum HomePage {
     FIRST,
-    RECENT,
     RADIO,
     BLUETOOTH,
     ADVERT,
@@ -112,8 +114,6 @@ private:
   NodePrefs* _node_prefs;
   uint8_t _page;
   bool _shutdown_init;
-  AdvertPath recent[UI_RECENT_LIST_SIZE];
-
 
   void renderBatteryIndicator(DisplayDriver& display, uint16_t batteryMilliVolts) {
     // Convert millivolts to percentage
@@ -221,38 +221,13 @@ public:
       if (_task->hasConnection()) {
         display.setColor(DisplayDriver::GREEN);
         display.setTextSize(1);
-        display.drawTextCentered(display.width() / 2, 43, "< Connected >");
+        display.drawTextCentered(display.width() / 2, 43, T(Str::CONNECTED));
 
       } else if (the_mesh.getBLEPin() != 0) { // BT pin
         display.setColor(DisplayDriver::RED);
         display.setTextSize(2);
         sprintf(tmp, "Pin:%d", the_mesh.getBLEPin());
         display.drawTextCentered(display.width() / 2, 43, tmp);
-      }
-    } else if (_page == HomePage::RECENT) {
-      the_mesh.getRecentlyHeard(recent, UI_RECENT_LIST_SIZE);
-      display.setColor(DisplayDriver::GREEN);
-      int y = 20;
-      for (int i = 0; i < UI_RECENT_LIST_SIZE; i++, y += 11) {
-        auto a = &recent[i];
-        if (a->name[0] == 0) continue;  // empty slot
-        int secs = _rtc->getCurrentTime() - a->recv_timestamp;
-        if (secs < 60) {
-          sprintf(tmp, "%ds", secs);
-        } else if (secs < 60*60) {
-          sprintf(tmp, "%dm", secs / 60);
-        } else {
-          sprintf(tmp, "%dh", secs / (60*60));
-        }
-
-        int timestamp_width = display.getTextWidth(tmp);
-        int max_name_width = display.width() - timestamp_width - 1;
-
-        char filtered_recent_name[sizeof(a->name)];
-        display.translateUTF8ToBlocks(filtered_recent_name, a->name, sizeof(filtered_recent_name));
-        display.drawTextEllipsized(0, y, max_name_width, filtered_recent_name);
-        display.setCursor(display.width() - timestamp_width - 1, y);
-        display.print(tmp);
       }
     } else if (_page == HomePage::RADIO) {
       display.setColor(DisplayDriver::YELLOW);
@@ -279,11 +254,13 @@ public:
           _task->isSerialEnabled() ? bluetooth_on : bluetooth_off,
           32, 32);
       display.setTextSize(1);
-      display.drawTextCentered(display.width() / 2, 64 - 11, "toggle: " PRESS_LABEL);
+      snprintf(tmp, sizeof(tmp), "%s%s", T(Str::TOGGLE_PREFIX), pressLabel());
+      display.drawTextCentered(display.width() / 2, 64 - 11, tmp);
     } else if (_page == HomePage::ADVERT) {
       display.setColor(DisplayDriver::GREEN);
       display.drawXbm((display.width() - 32) / 2, 18, advert_icon, 32, 32);
-      display.drawTextCentered(display.width() / 2, 64 - 11, "advert: " PRESS_LABEL);
+      snprintf(tmp, sizeof(tmp), "%s%s", T(Str::ADVERT_PREFIX), pressLabel());
+      display.drawTextCentered(display.width() / 2, 64 - 11, tmp);
 #if ENV_INCLUDE_GPS == 1
     } else if (_page == HomePage::GPS) {
       LocationProvider* nmea = sensors.getLocationProvider();
@@ -293,31 +270,31 @@ public:
 #ifdef PIN_GPS_SWITCH
       bool hw_gps_state = digitalRead(PIN_GPS_SWITCH);
       if (gps_state != hw_gps_state) {
-        strcpy(buf, gps_state ? "gps off(hw)" : "gps off(sw)");
+        strcpy(buf, gps_state ? T(Str::GPS_OFF_HW) : T(Str::GPS_OFF_SW));
       } else {
-        strcpy(buf, gps_state ? "gps on" : "gps off");
+        strcpy(buf, gps_state ? T(Str::GPS_ON) : T(Str::GPS_OFF));
       }
 #else
-      strcpy(buf, gps_state ? "gps on" : "gps off");
+      strcpy(buf, gps_state ? T(Str::GPS_ON) : T(Str::GPS_OFF));
 #endif
       display.drawTextLeftAlign(0, y, buf);
       if (nmea == NULL) {
         y = y + 12;
-        display.drawTextLeftAlign(0, y, "Can't access GPS");
+        display.drawTextLeftAlign(0, y, T(Str::GPS_NO_ACCESS));
       } else {
-        strcpy(buf, nmea->isValid()?"fix":"no fix");
+        strcpy(buf, nmea->isValid() ? T(Str::GPS_FIX) : T(Str::GPS_NO_FIX));
         display.drawTextRightAlign(display.width()-1, y, buf);
         y = y + 12;
-        display.drawTextLeftAlign(0, y, "sat");
+        display.drawTextLeftAlign(0, y, T(Str::GPS_SAT));
         sprintf(buf, "%d", nmea->satellitesCount());
         display.drawTextRightAlign(display.width()-1, y, buf);
         y = y + 12;
-        display.drawTextLeftAlign(0, y, "pos");
+        display.drawTextLeftAlign(0, y, T(Str::GPS_POS));
         sprintf(buf, "%.4f %.4f",
           nmea->getLatitude()/1000000., nmea->getLongitude()/1000000.);
         display.drawTextRightAlign(display.width()-1, y, buf);
         y = y + 12;
-        display.drawTextLeftAlign(0, y, "alt");
+        display.drawTextLeftAlign(0, y, T(Str::GPS_ALT));
         sprintf(buf, "%.2f", nmea->getAltitude()/1000.);
         display.drawTextRightAlign(display.width()-1, y, buf);
         y = y + 12;
@@ -350,39 +327,39 @@ public:
           case LPP_GPS: // GPS
             float lat, lon, alt;
             r.readGPS(lat, lon, alt);
-            strcpy(name, "gps"); sprintf(buf, "%.4f %.4f", lat, lon);
+            strcpy(name, T(Str::SENSOR_GPS)); sprintf(buf, "%.4f %.4f", lat, lon);
             break;
           case LPP_VOLTAGE:
             r.readVoltage(v);
-            strcpy(name, "voltage"); sprintf(buf, "%6.2f", v);
+            strcpy(name, T(Str::SENSOR_VOLTAGE)); sprintf(buf, "%6.2f", v);
             break;
           case LPP_CURRENT:
             r.readCurrent(v);
-            strcpy(name, "current"); sprintf(buf, "%.3f", v);
+            strcpy(name, T(Str::SENSOR_CURRENT)); sprintf(buf, "%.3f", v);
             break;
           case LPP_TEMPERATURE:
             r.readTemperature(v);
-            strcpy(name, "temperature"); sprintf(buf, "%.2f", v);
+            strcpy(name, T(Str::SENSOR_TEMPERATURE)); sprintf(buf, "%.2f", v);
             break;
           case LPP_RELATIVE_HUMIDITY:
             r.readRelativeHumidity(v);
-            strcpy(name, "humidity"); sprintf(buf, "%.2f", v);
+            strcpy(name, T(Str::SENSOR_HUMIDITY)); sprintf(buf, "%.2f", v);
             break;
           case LPP_BAROMETRIC_PRESSURE:
             r.readPressure(v);
-            strcpy(name, "pressure"); sprintf(buf, "%.2f", v);
+            strcpy(name, T(Str::SENSOR_PRESSURE)); sprintf(buf, "%.2f", v);
             break;
           case LPP_ALTITUDE:
             r.readAltitude(v);
-            strcpy(name, "altitude"); sprintf(buf, "%.0f", v);
+            strcpy(name, T(Str::SENSOR_ALTITUDE)); sprintf(buf, "%.0f", v);
             break;
           case LPP_POWER:
             r.readPower(v);
-            strcpy(name, "power"); sprintf(buf, "%6.2f", v);
+            strcpy(name, T(Str::SENSOR_POWER)); sprintf(buf, "%6.2f", v);
             break;
           default:
             r.skipData(type);
-            strcpy(name, "unk"); sprintf(buf, "");
+            strcpy(name, T(Str::SENSOR_UNKNOWN)); sprintf(buf, "");
         }
         display.setCursor(0, y);
         display.print(name);
@@ -399,10 +376,11 @@ public:
       display.setColor(DisplayDriver::GREEN);
       display.setTextSize(1);
       if (_shutdown_init) {
-        display.drawTextCentered(display.width() / 2, 34, "hibernating...");
+        display.drawTextCentered(display.width() / 2, 34, T(Str::HIBERNATING));
       } else {
         display.drawXbm((display.width() - 32) / 2, 18, power_icon, 32, 32);
-        display.drawTextCentered(display.width() / 2, 64 - 11, "hibernate:" PRESS_LABEL);
+        snprintf(tmp, sizeof(tmp), "%s%s", T(Str::HIBERNATE_PREFIX), pressLabel());
+        display.drawTextCentered(display.width() / 2, 64 - 11, tmp);
       }
     }
     return 5000;   // next render after 5000 ms
@@ -424,9 +402,9 @@ public:
     if (c == KEY_ENTER && _page == HomePage::ADVERT) {
       _task->notify(UIEventType::ack);
       if (the_mesh.advert()) {
-        _task->showAlert("Advert sent!", 1000);
+        _task->showAlert(T(Str::ADVERT_SENT), 1000);
       } else {
-        _task->showAlert("Advert failed..", 1000);
+        _task->showAlert(T(Str::ADVERT_FAILED), 1000);
       }
       return true;
     }
@@ -468,9 +446,9 @@ public:
     display.drawRect(0, 11, display.width(), 1);  // horiz line
 
     display.setColor(DisplayDriver::LIGHT);
-    display.drawTextCentered(display.width() / 2, 28, "not implemented yet");
+    display.drawTextCentered(display.width() / 2, 28, T(Str::NOT_IMPLEMENTED));
     display.setColor(DisplayDriver::GREEN);
-    display.drawTextCentered(display.width() / 2, 64 - 11, "Back: return");
+    display.drawTextCentered(display.width() / 2, 64 - 11, T(Str::BACK_RETURN));
     return 5000;
   }
 
@@ -543,8 +521,6 @@ public:
 // CANCEL handling, which still calls _task->gotoMenuScreen() directly) --
 // there is no submenu tree under them yet, so there's nothing to desync.
 // ---------------------------------------------------------------------------
-static void act_messages(void* ctx)  { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::RECENT); }
-static void act_channels(void* ctx)  { ((UITask*)ctx)->gotoDummyScreen("Channels"); }
 static void act_adverts(void* ctx)   { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::ADVERT); }
 static void act_radio(void* ctx)     { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::RADIO); }
 static void act_bluetooth(void* ctx) { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::BLUETOOTH); }
@@ -565,7 +541,7 @@ public:
     : _line1(_buf1), _line2(_buf2), _line3(_buf3),
       _widgets{ &_line1, &_line2, &_line3 },   // must be set here, not in the body --
       _form(nav, _title, _widgets, 3) {        // _form's ctor reads _widgets[i] immediately
-    strcpy(_title, "Contact");
+    strcpy(_title, T(Str::CONTACT_TITLE));
   }
 
   void setContact(const ContactInfo& c, mesh::RTCClock* rtc) {
@@ -573,24 +549,24 @@ public:
 
     const char* type_name;
     switch (c.type) {
-      case ADV_TYPE_CHAT:     type_name = "chat"; break;
-      case ADV_TYPE_REPEATER: type_name = "repeater"; break;
-      case ADV_TYPE_ROOM:     type_name = "room"; break;
-      case ADV_TYPE_SENSOR:   type_name = "sensor"; break;
-      default:                type_name = "unknown"; break;
+      case ADV_TYPE_CHAT:     type_name = T(Str::TYPE_CHAT); break;
+      case ADV_TYPE_REPEATER: type_name = T(Str::TYPE_REPEATER); break;
+      case ADV_TYPE_ROOM:     type_name = T(Str::TYPE_ROOM); break;
+      case ADV_TYPE_SENSOR:   type_name = T(Str::TYPE_SENSOR); break;
+      default:                type_name = T(Str::TYPE_UNKNOWN); break;
     }
-    snprintf(_buf1, sizeof(_buf1), "Type: %s", type_name);
+    snprintf(_buf1, sizeof(_buf1), T(Str::TYPE_LABEL), type_name);
 
     if (c.out_path_len == OUT_PATH_UNKNOWN) {
-      strcpy(_buf2, "Path: flood");
+      strcpy(_buf2, T(Str::PATH_FLOOD));
     } else {
-      snprintf(_buf2, sizeof(_buf2), "Path: %d hop(s)", (int)c.out_path_len);
+      snprintf(_buf2, sizeof(_buf2), T(Str::PATH_HOPS), (int)c.out_path_len);
     }
 
     int secs = rtc->getCurrentTime() - c.last_advert_timestamp;
     char agebuf[16];
     if (secs < 0) {
-      strcpy(agebuf, "unknown");
+      strcpy(agebuf, T(Str::TYPE_UNKNOWN));
     } else if (secs < 60) {
       sprintf(agebuf, "%ds", secs);
     } else if (secs < 60 * 60) {
@@ -598,7 +574,7 @@ public:
     } else {
       sprintf(agebuf, "%dh", secs / (60 * 60));
     }
-    snprintf(_buf3, sizeof(_buf3), "Last advert: %s ago", agebuf);
+    snprintf(_buf3, sizeof(_buf3), T(Str::LAST_ADVERT), agebuf);
   }
 
   int render(DisplayDriver& display) override { return _form.render(display); }
@@ -623,11 +599,11 @@ class RenameNodeScreen : public UIScreen {
 public:
   RenameNodeScreen(NavStack* nav, NodePrefs* prefs)
     : _prefs(prefs), _nav(nav),
-      _field("Name", _buf, sizeof(_buf)),
-      _save("Save", &doSave, this),
-      _cancel("Cancel", &doCancel, this),
+      _field(T(Str::FIELD_NAME), _buf, sizeof(_buf)),
+      _save(T(Str::ACTION_SAVE), &doSave, this),
+      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
       _widgets{ &_field, &_save, &_cancel },   // must be set here, not in the body --
-      _form(nav, "Rename node", _widgets, 3) { // _form's ctor reads _widgets[i] immediately
+      _form(nav, T(Str::MENU_RENAME_NODE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
     _buf[0] = 0;
   }
 
@@ -680,12 +656,12 @@ public:
     display.setTextSize(1);
     display.setColor(DisplayDriver::YELLOW);
     display.setCursor(0, 0);
-    display.print("Contacts");
+    display.print(T(Str::MENU_CONTACTS));
     display.drawRect(0, 11, display.width(), 1);
 
     if (n == 0) {
       display.setColor(DisplayDriver::LIGHT);
-      display.drawTextCentered(display.width() / 2, 30, "No contacts yet");
+      display.drawTextCentered(display.width() / 2, 30, T(Str::NO_CONTACTS_YET));
       return 2000;
     }
 
@@ -755,6 +731,324 @@ private:
   ContactDetailScreen* _detail;
   mesh::RTCClock* _rtc;
   int _sel = 0, _top = 0;
+};
+
+// Shows the messages logged for one channel (MyMesh::getChannelMessage()/
+// countChannelMessages() -- an in-RAM-only recent-activity ring, not the
+// durable flash-backed history the full plan still calls for). Replaces
+// the previous read-only "channel info" screen entirely -- what you get
+// after selecting a channel is now its message history, not static
+// name/secret/hash details. setChannel() sets which channel to show and
+// resets scroll position to newest; called every time before this screen
+// is pushed (mirrors RenameNodeScreen's reload() convention).
+class ChannelMessagesScreen : public UIScreen {
+public:
+  explicit ChannelMessagesScreen(NavStack* nav) : _nav(nav) { }
+
+  void setChannel(uint8_t channel_idx, const char* channel_name) {
+    _channel_idx = channel_idx;
+    display.translateUTF8ToBlocks(_title, channel_name, sizeof(_title));
+    _pos = 0; // 0 = newest
+  }
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print(_title);
+    display.drawRect(0, 11, display.width(), 1);
+
+    int total = the_mesh.countChannelMessages(_channel_idx);
+    ChannelMsgEntry msg;
+    if (total == 0 || !the_mesh.getChannelMessage(_channel_idx, _pos, msg)) {
+      display.setColor(DisplayDriver::LIGHT);
+      display.drawTextCentered(display.width() / 2, 30, T(Str::NO_MESSAGES_YET));
+      return 2000;
+    }
+
+    char tmp[16];
+    snprintf(tmp, sizeof(tmp), "%d/%d", _pos + 1, total);
+    display.setColor(DisplayDriver::GREEN);
+    display.setCursor(display.width() - display.getTextWidth(tmp) - 2, 0);
+    display.print(tmp);
+
+    // Absolute time, not elapsed-since math -- msg.timestamp is this
+    // device's own receive-time (see MyMesh::onChannelMessageRecv()), so
+    // just format it directly rather than subtracting against "now".
+    DateTime dt(msg.timestamp);
+    char timebuf[16];
+    snprintf(timebuf, sizeof(timebuf), "%02d:%02d %d %s", dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
+    display.setCursor(0, 14);
+    display.setColor(DisplayDriver::GREEN);
+    display.print(timebuf);
+
+    display.setCursor(0, 25);
+    display.setColor(DisplayDriver::LIGHT);
+    char filtered_msg[sizeof(msg.text)];
+    display.translateUTF8ToBlocks(filtered_msg, msg.text, sizeof(filtered_msg));
+    display.printWordWrap(filtered_msg, display.width());
+
+    return 2000;
+  }
+
+  bool handleInput(char c) override {
+    int total = the_mesh.countChannelMessages(_channel_idx);
+    if (c == KEY_UP && _pos > 0) { _pos--; return true; }           // newer
+    if (c == KEY_DOWN && _pos < total - 1) { _pos++; return true; } // older
+    if (c == KEY_CANCEL) return _nav->pop();
+    return false;
+  }
+
+private:
+  NavStack* _nav;
+  uint8_t _channel_idx = 0;
+  int _pos = 0;
+  char _title[32];
+};
+
+// Mirrors ContactListScreen, but unlike contacts, channel slots can have
+// holes (CMD_SET_CHANNEL with an empty name/secret deletes a slot without
+// compacting the rest) -- so this screen tracks each populated *slot index*
+// alongside its visual row position, and ENTER passes the tracked slot
+// index, never the row ordinal, to ChannelMessagesScreen. Also folds in
+// what used to be a separate "Add hashtag channel" menu item: the row
+// right after the last populated channel is a synthetic "+ Add channel"
+// action, so the whole Channels flow -- browse and add -- lives in this
+// one screen instead of a "View all" submenu layer.
+class ChannelListScreen : public UIScreen {
+public:
+  static const int VISIBLE_ROWS = 4;
+  static const int ROW_H = 12;
+
+  ChannelListScreen(NavStack* nav, ChannelMessagesScreen* messages, UITask* task)
+    : _nav(nav), _messages(messages), _task(task) { }
+
+  int render(DisplayDriver& display) override {
+    int n = collectPopulatedSlots();
+    int rows = n + 1; // +1 for the trailing "+ Add channel" row
+
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print(T(Str::CHANNELS_TITLE));
+    display.drawRect(0, 11, display.width(), 1);
+
+    if (_sel >= rows) _sel = rows - 1;   // list can shrink between renders
+    scrollToSel(rows);
+
+    for (int vi = 0; vi < VISIBLE_ROWS; vi++) {
+      int row = _top + vi;
+      if (row >= rows) break;
+      int y = 14 + vi * ROW_H;
+      if (row == _sel) {
+        display.setColor(DisplayDriver::LIGHT);
+        display.fillRect(0, y, display.width(), ROW_H);
+        display.setColor(DisplayDriver::DARK);
+      } else {
+        display.setColor(DisplayDriver::LIGHT);
+      }
+      display.setCursor(6, y + 2);
+      if (row < n) {
+        ChannelDetails ch;
+        the_mesh.getChannel(_slots[row], ch);
+        char filtered_name[sizeof(ch.name)];
+        display.translateUTF8ToBlocks(filtered_name, ch.name, sizeof(filtered_name));
+        display.print(filtered_name);
+      } else {
+        display.print(T(Str::ADD_CHANNEL_ROW));
+      }
+    }
+
+    display.setColor(DisplayDriver::GREEN);
+    if (_top > 0) {
+      display.setCursor(display.width() - 8, 14);
+      display.print("^");
+    }
+    if (_top + VISIBLE_ROWS < rows) {
+      display.setCursor(display.width() - 8, 14 + (VISIBLE_ROWS - 1) * ROW_H + 2);
+      display.print("v");
+    }
+    return 2000;   // refresh periodically -- CMD_SET_CHANNEL can add/remove channels while this is open
+  }
+
+  bool handleInput(char c) override {
+    int n = collectPopulatedSlots();
+    int rows = n + 1;
+    if (c == KEY_UP) {
+      _sel = (_sel + rows - 1) % rows;
+      return true;
+    }
+    if (c == KEY_DOWN) {
+      _sel = (_sel + 1) % rows;
+      return true;
+    }
+    if (c == KEY_ENTER) {
+      if (_sel == n) {
+        _task->gotoAddHashtagChannel();
+        return true;
+      }
+      ChannelDetails ch;
+      if (the_mesh.getChannel(_slots[_sel], ch)) {  // _slots[_sel] is the physical slot, not _sel itself
+        _messages->setChannel(_slots[_sel], ch.name);
+        _nav->push(_messages);
+      }
+      return true;
+    }
+    if (c == KEY_CANCEL) return _nav->pop();
+    return false;
+  }
+
+private:
+  // Rebuilds _slots[] (populated slot indices, in ascending order) and
+  // returns how many were found. Called from both render() and
+  // handleInput() since the live channel table can change between calls
+  // (CMD_SET_CHANNEL) and this screen has no separate "on channel changed"
+  // notification to invalidate a cached copy.
+  int collectPopulatedSlots() {
+    int n = 0;
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS && n < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails ch;
+      if (the_mesh.getChannel(idx, ch) && ch.name[0] != 0) {
+        _slots[n++] = idx;
+      }
+    }
+    return n;
+  }
+
+  void scrollToSel(int rows) {
+    if (_sel < _top) _top = _sel;
+    if (_sel >= _top + VISIBLE_ROWS) _top = _sel - (VISIBLE_ROWS - 1);
+    if (_top > rows - VISIBLE_ROWS) _top = rows > VISIBLE_ROWS ? rows - VISIBLE_ROWS : 0;
+  }
+
+  NavStack* _nav;
+  ChannelMessagesScreen* _messages;
+  UITask* _task;
+  int _slots[MAX_GROUP_CHANNELS];
+  int _sel = 0, _top = 0;
+};
+
+// Hashtag-channel "join/create" flow. Mirrors RenameNodeScreen's
+// TextFieldWidget/ActionWidget shape, but MUST use Charset::ASCII_ONLY, not
+// the default -- the typed name gets sha256()'d and stored as the channel's
+// real UTF-8 name, and PolishFont5x7's 0x80-0x91 glyphs are a private
+// single-byte codepage, not UTF-8 (see Widgets.h's Charset comment). The
+// leading '#' is prepended by doSave(), not typed -- the field only ever
+// holds the bare tag text (e.g. "test").
+//
+// reset() must be called (by UITask::gotoAddHashtagChannel(), below) every
+// time before this screen is pushed, so the field always starts blank
+// rather than whatever was left over from a prior attempt.
+class AddHashtagChannelScreen : public UIScreen {
+public:
+  AddHashtagChannelScreen(NavStack* nav, UITask* task)
+    : _task(task), _nav(nav),
+      _field(T(Str::FIELD_TAG), _buf, sizeof(_buf), Charset::ASCII_ONLY),
+      _save(T(Str::ACTION_SAVE), &doSave, this),
+      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
+      _widgets{ &_field, &_save, &_cancel },   // must be set here, not in the body --
+      _form(nav, T(Str::ADD_CHANNEL_TITLE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
+    _buf[0] = 0;
+  }
+
+  void reset() { _buf[0] = 0; }
+
+  int render(DisplayDriver& display) override { return _form.render(display); }
+  bool handleInput(char c) override { return _form.handleInput(c); }
+
+private:
+  static void doSave(void* ctx) {
+    AddHashtagChannelScreen* self = (AddHashtagChannelScreen*)ctx;
+
+    // TextFieldWidget's own commit path (KEY_ENTER while editing) already
+    // rtrim()s _buf; this screen also trims defensively in case doSave()
+    // is ever reached without going through that path first.
+    char trimmed[sizeof(self->_buf)];
+    strncpy(trimmed, self->_buf, sizeof(trimmed) - 1);
+    trimmed[sizeof(trimmed) - 1] = 0;
+    int n = (int)strlen(trimmed);
+    while (n > 0 && trimmed[n - 1] == ' ') trimmed[--n] = 0;
+
+    if (n == 0) {
+      self->_task->showAlert(T(Str::ENTER_A_NAME), 1200);
+      return;
+    }
+
+    // Defensive-only: neither charset (FULL or ASCII_ONLY) includes '#', so
+    // a handheld user cannot type a leading '#' through this screen today.
+    // Kept in case this same save logic is ever reached from a future
+    // programmatic entry point -- strip ALL leading '#'s before re-adding
+    // exactly one, since stripping only one would silently reinterpret
+    // "##test" as "#test".
+    char* tag = trimmed;
+    while (*tag == '#') tag++;
+
+    char full_name[32];
+    int full_len = snprintf(full_name, sizeof(full_name), "#%s", tag);
+    if (full_len >= (int)sizeof(full_name)) {
+      // Reject, don't truncate -- a truncated name would hash differently
+      // than what the user actually typed, silently diverging from what
+      // any other MeshCore client hashing the full name would compute.
+      self->_task->showAlert(T(Str::NAME_TOO_LONG), 1200);
+      return;
+    }
+
+    uint8_t secret[32];
+    memset(secret, 0, sizeof(secret));
+    mesh::Utils::sha256(secret, 16, (const uint8_t*)full_name, strlen(full_name));
+
+    // Duplicate check: same name or same derived secret means "already
+    // joined" -- don't consume another slot.
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails existing;
+      if (!the_mesh.getChannel(idx, existing) || existing.name[0] == 0) continue;
+      if (strcmp(existing.name, full_name) == 0 ||
+          memcmp(existing.channel.secret, secret, sizeof(secret)) == 0) {
+        self->_task->showAlert(T(Str::ALREADY_JOINED), 1200);
+        return;
+      }
+    }
+
+    // First empty slot wins (matches docs/companion_protocol.md's Channel
+    // Lifecycle section).
+    int freeIdx = -1;
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails tmp;
+      if (the_mesh.getChannel(idx, tmp) && tmp.name[0] == 0) { freeIdx = idx; break; }
+    }
+    if (freeIdx < 0) {
+      self->_task->showAlert(T(Str::CHANNELS_FULL), 1200);
+      return;
+    }
+
+    ChannelDetails details;
+    memset(&details, 0, sizeof(details));
+    strncpy(details.name, full_name, sizeof(details.name) - 1);
+    memcpy(details.channel.secret, secret, sizeof(details.channel.secret));
+
+    if (the_mesh.setChannelAndSave(freeIdx, details) == MyMesh::SetChannelResult::OK) {
+      self->_task->showAlert(T(Str::CHANNEL_ADDED), 1000);
+      self->_nav->pop();
+    } else {
+      // setChannelAndSave() has already rolled back any in-RAM mutation on
+      // failure -- safe to report a plain error and stay on this screen so
+      // the attempt isn't silently lost.
+      self->_task->showAlert(T(Str::SAVE_FAILED), 1200);
+    }
+  }
+
+  static void doCancel(void* ctx) {
+    ((AddHashtagChannelScreen*)ctx)->_nav->pop();
+  }
+
+  UITask* _task;
+  NavStack* _nav;
+  char _buf[26];   // "#" + up to 25 chars still fits ChannelDetails::name[32]-1
+  TextFieldWidget _field;
+  ActionWidget _save;
+  ActionWidget _cancel;
+  Widget* _widgets[3];
+  FormScreen _form;
 };
 
 class MsgPreviewScreen : public UIScreen {
@@ -886,29 +1180,32 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 
   contact_detail = new ContactDetailScreen(&_nav);
   contact_list = new ContactListScreen(&_nav, (ContactDetailScreen*)contact_detail, &rtc_clock);
+  channel_messages = new ChannelMessagesScreen(&_nav);
+  add_hashtag_channel = new AddHashtagChannelScreen(&_nav, this);
+  channel_list = new ChannelListScreen(&_nav, (ChannelMessagesScreen*)channel_messages, this);
   rename_node = new RenameNodeScreen(&_nav, node_prefs);
   font_test = new FontTestScreen(this);   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
 
   static MenuItem contacts_items[] = {
-    { "View all", contact_list },
+    { T(Str::VIEW_ALL), contact_list },
   };
-  contacts_menu = new ListMenuScreen(&_nav, "Contacts", contacts_items, 1);
+  contacts_menu = new ListMenuScreen(&_nav, T(Str::MENU_CONTACTS), contacts_items, 1);
 
   static MenuItem root_items[] = {
-    { "Messages",     nullptr,       act_messages,     this },
-    { "Contacts",     nullptr,       nullptr,          nullptr },   // target filled in below (contacts_menu not known until now)
-    { "Channels",     nullptr,       act_channels,     this },
-    { "Adverts",      nullptr,       act_adverts,      this },
-    { "Radio",        nullptr,       act_radio,        this },
-    { "Bluetooth",    nullptr,       act_bluetooth,    this },
-    { "Time",         nullptr,       act_time,         this },
-    { "System",       nullptr,       act_system,       this },
-    { "Rename node",  nullptr,       act_rename_node,  this },
-    { "Tools",        nullptr,       act_tools,        this },
-    { "Shutdown",     nullptr,       act_shutdown,     this },
+    { T(Str::MENU_CONTACTS),    nullptr,       nullptr,          nullptr },   // target filled in below (contacts_menu not known until now)
+    { T(Str::MENU_CHANNELS),    nullptr,       nullptr,          nullptr },   // target filled in below (channel_list not known until now)
+    { T(Str::MENU_ADVERTS),     nullptr,       act_adverts,      this },
+    { T(Str::MENU_RADIO),       nullptr,       act_radio,        this },
+    { T(Str::MENU_BLUETOOTH),   nullptr,       act_bluetooth,    this },
+    { T(Str::MENU_TIME),        nullptr,       act_time,         this },
+    { T(Str::MENU_SYSTEM),      nullptr,       act_system,       this },
+    { T(Str::MENU_RENAME_NODE), nullptr,       act_rename_node,  this },
+    { T(Str::MENU_TOOLS),       nullptr,       act_tools,        this },
+    { T(Str::MENU_SHUTDOWN),    nullptr,       act_shutdown,     this },
   };
-  root_items[1].target = contacts_menu;
-  menu = new ListMenuScreen(&_nav, "Main menu", root_items, 11);
+  root_items[0].target = contacts_menu;
+  root_items[1].target = channel_list;   // Channels goes straight into the list now -- no "View all" submenu layer
+  menu = new ListMenuScreen(&_nav, T(Str::MAIN_MENU), root_items, 10);
 
   _nav.begin(this, &UITask::applyScreen, menu);
 
@@ -1021,6 +1318,11 @@ void UITask::gotoDummyScreen(const char* title) {
 void UITask::gotoRenameNode() {
   ((RenameNodeScreen *) rename_node)->reload();   // always start from the current name, not a stale edit
   _nav.push(rename_node);
+}
+
+void UITask::gotoAddHashtagChannel() {
+  ((AddHashtagChannelScreen *) add_hashtag_channel)->reset();   // always start blank, not a stale attempt
+  _nav.push(add_hashtag_channel);
 }
 
 void UITask::gotoFontTest() {   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
@@ -1202,8 +1504,8 @@ void UITask::loop() {
           _display->startFrame();
           _display->setTextSize(2);
           _display->setColor(DisplayDriver::RED);
-          _display->drawTextCentered(_display->width() / 2, 20, "Low Battery.");
-          _display->drawTextCentered(_display->width() / 2, 40, "Shutting Down!");
+          _display->drawTextCentered(_display->width() / 2, 20, T(Str::LOW_BATTERY));
+          _display->drawTextCentered(_display->width() / 2, 40, T(Str::SHUTTING_DOWN));
           _display->endFrame();
           if (_display->isEink() == false) { delay(3000); }
         }
@@ -1277,7 +1579,7 @@ void UITask::toggleGPS() {
           notify(UIEventType::ack);
         }
         the_mesh.savePrefs();
-        showAlert(_node_prefs->gps_enabled ? "GPS: Enabled" : "GPS: Disabled", 800);
+        showAlert(_node_prefs->gps_enabled ? T(Str::GPS_ENABLED) : T(Str::GPS_DISABLED), 800);
         _next_refresh = 0;
         break;
       }
@@ -1296,7 +1598,7 @@ void UITask::toggleBuzzer() {
     }
     _node_prefs->buzzer_quiet = buzzer.isQuiet();
     the_mesh.savePrefs();
-    showAlert(buzzer.isQuiet() ? "Buzzer: OFF" : "Buzzer: ON", 800);
+    showAlert(buzzer.isQuiet() ? T(Str::BUZZER_OFF) : T(Str::BUZZER_ON), 800);
     _next_refresh = 0;  // trigger refresh
   #endif
 }
