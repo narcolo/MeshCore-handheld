@@ -13,6 +13,7 @@
 // sufficient; no virtual/override needed.
 
 #include <helpers/ui/SSD1306Display.h>
+#include <Fonts/TomThumb.h>
 #include "../../examples/companion_radio/ui-handheld/PolishFont5x7.h"
 
 class PolishSSD1306Display : public SSD1306Display {
@@ -24,6 +25,15 @@ public:
     bool ok = SSD1306Display::begin();
     display.setFont(&PolishFont5x7);
     return ok;
+  }
+
+  // Overrides the base's NULL (classic font) restore-point with
+  // &PolishFont5x7, this board's actual normal font (set in begin() above).
+  // TomThumb itself is plain ASCII (no Polish glyphs) but that's fine --
+  // it's only ever used for short English/ASCII hint lines, never for
+  // contact names or message text.
+  void setCompactFont(bool enable) override {
+    display.setFont(enable ? &TomThumb : &PolishFont5x7);
   }
 
   // Overrides the base class's generic UTF-8-to-block-character fallback:
@@ -58,6 +68,14 @@ public:
     size_t j = 0;
     for (size_t i = 0; src[i] != 0 && j < dest_size - 1; i++) {
       unsigned char c = (unsigned char)src[i];
+      if (c == '\n') {
+        // Real line feed -- see DisplayDriver::translateUTF8ToBlocks()'s
+        // base-class comment: it's neither printable-ASCII nor a UTF-8
+        // lead byte, so without this case it silently vanished here too,
+        // flattening every multi-line message onto one line.
+        dest[j++] = (char)c;
+        continue;
+      }
       if (c >= 32 && c <= 126) {
         dest[j++] = (char)c;  // ASCII printable
         continue;

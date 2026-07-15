@@ -56,16 +56,16 @@ class UITask : public AbstractUITask {
   UIScreen* msg_preview;
   UIScreen* menu;
   UIScreen* dummy;
-  UIScreen* contacts_menu;
   UIScreen* contact_list;
   UIScreen* contact_detail;
   UIScreen* contact_messages;
-  UIScreen* compose_contact_message;
   UIScreen* channel_list;
   UIScreen* channel_messages;
-  UIScreen* compose_channel_message;
-  UIScreen* add_hashtag_channel;
-  UIScreen* rename_node;
+  // Single shared hierarchical joystick text editor (HierarchicalTextEditorScreen)
+  // -- reused for renaming this node, adding a hashtag channel, and composing
+  // a channel/contact message, each configured via a distinct goto*() below
+  // rather than one separate near-duplicate screen class per use.
+  UIScreen* text_editor;
   UIScreen* font_test;   // TEMPORARY debug screen -- remove once PolishFont5x7 is confirmed correct
   UIScreen* curr;
 

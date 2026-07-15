@@ -16,7 +16,6 @@ inline const char* T(Str s) {
     case Str::MENU_TOOLS:       return "Tools";
     case Str::MENU_SHUTDOWN:    return "Shutdown";
     case Str::MAIN_MENU:        return "Main menu";
-    case Str::VIEW_ALL:         return "View all";
 
     case Str::CHANNELS_TITLE:   return "Channels";
     case Str::ADD_CHANNEL_ROW:  return "+ Add channel";
@@ -93,6 +92,12 @@ inline const char* T(Str s) {
     case Str::ENTER_A_MESSAGE:  return "Enter a message";
     case Str::MESSAGE_SENT:     return "Message sent";
     case Str::SEND_FAILED:      return "Send failed";
+
+    case Str::TEXT_FULL:        return "Text full";
+    case Str::MODE_LOWER:       return "abc";
+    case Str::MODE_UPPER:       return "ABC";
+    case Str::MODE_DIGITS:      return "123";
+    case Str::MODE_PUNCT:       return "?!";
   }
   return "?";
 }

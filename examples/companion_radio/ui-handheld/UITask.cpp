@@ -35,6 +35,385 @@ static const char* pressLabel() {
 }
 
 #include "icons.h"
+#include "TextInputState.h"
+
+// ---------------------------------------------------------------------
+// HierarchicalTextEditorScreen -- the four-direction joystick text editor.
+// All layout/tree data lives in KeyboardLayout.h; all navigation state
+// lives in TextInputState (unit-tested headless in
+// test/test_ui_handheld/test_keyboard.cpp) -- this class only turns that
+// state into pixels and wires physical key codes into it.
+//
+// One shared instance is reused for every text-entry need in this UI
+// (renaming this node, adding a hashtag channel, composing a channel/
+// contact message) instead of one near-duplicate FormScreen+
+// TextFieldWidget-based screen per use -- each entry point
+// (UITask::gotoRenameNode() etc.) configures it via reset()/setChannelIdx()/
+// setRecipient() then pushes it; this screen's own finish() dispatches on
+// _purpose for the per-use save/send logic once the user leaves (double-
+// click OK at the root menu).
+//
+// Internal buffer (TextInputState's _buf) is PolishFont5x7's codepage, not
+// UTF-8 -- see KeyboardLayout.h's top comment -- so it prints directly with
+// no transcoding; conversion only happens at the edges: incoming prefill
+// text (already UTF-8, e.g. NodePrefs::node_name) is decoded via the
+// existing translateUTF8ToBlocks() before seeding, and the finished text is
+// re-encoded via translateBlocksToUTF8() before it's used for anything
+// that needs real UTF-8 (saving, hashing, sending) -- exactly the same
+// boundary the earlier compose screens already established.
+class HierarchicalTextEditorScreen : public UIScreen {
+public:
+  enum class Purpose { RENAME_NODE, ADD_HASHTAG_CHANNEL, COMPOSE_CHANNEL_MESSAGE, COMPOSE_CONTACT_MESSAGE };
+  static const int BUF_CAP = 160;   // matches MSG_LOG_TEXT_LEN, the largest of the four uses
+
+  HierarchicalTextEditorScreen(NavStack* nav, UITask* task, NodePrefs* prefs)
+    : _nav(nav), _task(task), _prefs(prefs) {}
+
+  // prefill_utf8: existing text to start from (real UTF-8, e.g. straight
+  // from NodePrefs::node_name), or nullptr/"" for blank.
+  void reset(Purpose purpose, const char* prefill_utf8, int max_len) {
+    _purpose = purpose;
+    int cap = max_len < BUF_CAP ? max_len + 1 : BUF_CAP;
+    if (cap > BUF_CAP) cap = BUF_CAP;
+    _state.reset(_buf, cap, max_len);
+    if (prefill_utf8 && prefill_utf8[0]) {
+      char decoded[BUF_CAP];
+      display.translateUTF8ToBlocks(decoded, prefill_utf8, sizeof(decoded));
+      _state.seedText(decoded);
+    }
+  }
+  void setChannelIdx(uint8_t idx) { _channel_idx = idx; }
+  void setRecipient(const ContactInfo& c) { _recipient = c; }
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+
+    // Text area + mode/lang status, sharing the top row (spec: "if the
+    // existing UI has a language indicator, show the mode next to it").
+    char modeTag[16];
+#ifdef LANG_PL
+    const char* langTag = "PL";
+#else
+    const char* langTag = "EN";
+#endif
+    Str modeStr = _state.mode() == KbMode::UPPER ? Str::MODE_UPPER
+                : _state.mode() == KbMode::DIGITS ? Str::MODE_DIGITS
+                : _state.mode() == KbMode::PUNCT ? Str::MODE_PUNCT
+                : Str::MODE_LOWER;
+    snprintf(modeTag, sizeof(modeTag), "%s %s", langTag, T(modeStr));
+    display.setColor(DisplayDriver::GREEN);
+    display.drawTextRightAlign(display.width(), 0, modeTag);
+
+    // Show the tail of the typed text (it only ever grows at the end),
+    // so newly-typed characters near the end stay visible once the line
+    // is too long to show from the start. text() is ALREADY PolishFont5x7
+    // codepage-native (see this class's top comment) -- printed directly,
+    // NOT through translateUTF8ToBlocks() (that expects real UTF-8 input;
+    // running our own codepage bytes through it would corrupt them, since
+    // 0x80-0x91 aren't valid UTF-8 lead bytes).
+    //
+    // The buffer may contain real '\n' bytes now (KeyboardLayout.h's
+    // cNewline) -- printing one directly here would jump this single-line
+    // preview to a second line via Adafruit_GFX's own '\n' handling, so
+    // build an escaped copy (each '\n' -> the two visible chars '\','n')
+    // just for this preview; the underlying buffer keeps the raw '\n'.
+    char previewBuf[BUF_CAP * 2];
+    {
+      const char* raw = _state.text();
+      size_t oi = 0;
+      for (size_t ri = 0; raw[ri] != 0 && oi + 2 < sizeof(previewBuf); ri++) {
+        if (raw[ri] == '\n') { previewBuf[oi++] = '\\'; previewBuf[oi++] = 'n'; }
+        else previewBuf[oi++] = raw[ri];
+      }
+      previewBuf[oi] = 0;
+    }
+    const char* text = previewBuf;
+    int total = (int)strlen(text);
+    int textAreaWidth = display.width() - display.getTextWidth(modeTag) - 4;
+    int start = total;
+    while (start > 0 && display.getTextWidth(text + start - 1) <= textAreaWidth) start--;
+    display.setColor(DisplayDriver::LIGHT);
+    display.setCursor(0, 0);
+    display.print(text + start);
+    display.setColor(DisplayDriver::YELLOW);
+    display.print("_");   // cursor -- insertion is always at the end
+
+    display.drawRect(0, 11, display.width(), 1);
+
+    // Directional options, in their physical positions.
+    char up[8], right[8], down[8], left[8];
+    bool upHl, rightHl, downHl, leftHl;
+    computeDirLabel((int)KbDir::UP, up, sizeof(up), upHl);
+    computeDirLabel((int)KbDir::RIGHT, right, sizeof(right), rightHl);
+    computeDirLabel((int)KbDir::DOWN, down, sizeof(down), downHl);
+    computeDirLabel((int)KbDir::LEFT, left, sizeof(left), leftHl);
+
+    drawDirOption(display, display.width() / 2, 16, up, upHl, true);
+    drawDirOption(display, display.width() / 2, 46, down, downHl, true);
+    drawDirOption(display, 2, 31, left, leftHl, false);
+    drawDirOption(display, display.width() - 2, 31, right, rightHl, false);
+
+    // Bottom status hint -- what OK/Back do right now. Printed in the
+    // compact TomThumb font (see DisplayDriver::setCompactFont()) instead
+    // of this screen's normal font -- PolishFont5x7/the classic font are
+    // both too wide to fit "hold=mode" alongside the rest on one 128px
+    // row; TomThumb's ~4px advance leaves plenty of room.
+    const char* hint;
+    switch (_state.phase()) {
+      case KbPhase::CHAR_SELECTED:    hint = "OK=insert  long=accent"; break;
+      case KbPhase::DIACRITIC_SELECT: hint = "OK=insert  Back=cancel"; break;
+      case KbPhase::MODE_SELECT:      hint = "OK=switch  Back=cancel"; break;
+      case KbPhase::FINISH_CONFIRM:   hint = "pick, then OK"; break;
+      // hold=mode only applies at root -- long-OK is a no-op mid-navigation
+      // (see TextInputState::handleKey()'s NAVIGATING case).
+      default: hint = _state.atRoot() ? "OK=space  2x=finish  hold=mode" : "OK=space"; break;
+    }
+    // Inverted (light bar, dark text) -- same technique as every other
+    // "active" element in this UI (ListMenuScreen's selected row,
+    // drawDirOption()'s highlighted branch above): fill light, then draw
+    // text in DARK so it "cuts out" of the bar.
+    display.setColor(DisplayDriver::LIGHT);
+    display.fillRect(0, 56, display.width(), display.height() - 56);
+    display.setColor(DisplayDriver::DARK);
+    // y=63 (the screen's last row), not 56 -- unlike PolishFont5x7 (authored
+    // with yOffset=0 specifically to fake top-left-origin positioning),
+    // TomThumb is a normal baseline-anchored GFXfont: setCursor(x,y) here
+    // means "y is the text baseline", and its glyphs extend upward from
+    // there (as much as 5px) but never *below* the baseline, so anchoring
+    // at the last row draws entirely inside the bar above with no clipping.
+    display.setCompactFont(true);
+    display.setCursor(0, 63);
+    display.print(hint);
+    display.setCompactFont(false);   // restore before returning -- 'display' is shared by every other screen
+
+    return 150;   // fast enough to feel responsive; no animation needs faster
+  }
+
+  bool handleInput(char c) override {
+    auto result = _state.handleKey(c);
+    if (_state.consumeTextFullFlag()) _task->showAlert(T(Str::TEXT_FULL), 1000);
+    if (result == TextInputState::Result::FINISHED) finish();
+    else if (result == TextInputState::Result::CANCELLED) _nav->pop();
+    return true;
+  }
+
+  // Only true while sitting at the root mode menu -- see TextInputState::
+  // atRoot() and KEY_ENTER_DOUBLE's comment in UIScreen.h for why this is
+  // scoped rather than armed for this screen's whole lifetime.
+  bool wantsOkDoubleClick() const override { return _state.atRoot(); }
+
+private:
+  // Fills 'out' with what to show in direction 'dir' at the current
+  // phase, and whether it should render highlighted -- keeps the render()
+  // body itself free of phase-specific branching per direction.
+  void computeDirLabel(int dir, char* out, size_t outsz, bool& highlighted) {
+    out[0] = 0;
+    highlighted = false;
+
+    switch (_state.phase()) {
+      case KbPhase::FINISH_CONFIRM: {
+        // Up = Save/Send (wording depends on _purpose), Down = Cancel;
+        // Left/Right unused -- matches TextInputState's own Up/Down mapping.
+        if (dir == (int)KbDir::UP) strncpy(out, finishActionLabel(), outsz - 1);
+        else if (dir == (int)KbDir::DOWN) strncpy(out, "Cancel", outsz - 1);
+        else return;
+        out[outsz - 1] = 0;
+        bool isSend;
+        if (_state.finishChoiceHighlighted(isSend)) {
+          highlighted = (isSend && dir == (int)KbDir::UP) || (!isSend && dir == (int)KbDir::DOWN);
+        }
+        break;
+      }
+      case KbPhase::MODE_SELECT: {
+        static const Str kLabels[KB_DIR_COUNT] = { Str::MODE_UPPER, Str::MODE_DIGITS, Str::MODE_LOWER, Str::MODE_PUNCT };
+        static const KbMode kModes[KB_DIR_COUNT] = { KbMode::UPPER, KbMode::DIGITS, KbMode::LOWER, KbMode::PUNCT };
+        strncpy(out, T(kLabels[dir]), outsz - 1); out[outsz - 1] = 0;
+        KbMode hl;
+        highlighted = _state.modeChoiceHighlighted(hl) && hl == kModes[dir];
+        break;
+      }
+      case KbPhase::DIACRITIC_SELECT: {
+        char opts[KB_DIR_COUNT];
+        _state.diacriticOptionsForDisplay(opts);
+        if (opts[dir] != 0) { out[0] = opts[dir]; out[1] = 0; }
+        highlighted = (opts[dir] != 0 && opts[dir] == _state.diacriticHighlighted());
+        break;
+      }
+      case KbPhase::NAVIGATING:
+      case KbPhase::CHAR_SELECTED:
+      default: {
+        const KbNode* child = _state.currentNode()->child[dir];
+        if (child) {
+          if (child->leaf_char != 0) {
+            char ch = _state.caseAppliedChar(child->leaf_char);
+            if (ch == '\n') {
+              // Printing the raw byte here would jump this direction-hint
+              // slot to the next display line (see the preview-line
+              // comment in render()) -- show a visible placeholder instead.
+              strncpy(out, "NL", outsz - 1); out[outsz - 1] = 0;
+            } else {
+              out[0] = ch;
+              out[1] = 0;
+            }
+          } else {
+            strncpy(out, child->label ? child->label : "", outsz - 1);
+            out[outsz - 1] = 0;
+          }
+        }
+        highlighted = _state.isSelectedDirection(dir);
+        break;
+      }
+    }
+  }
+
+  void drawDirOption(DisplayDriver& display, int x, int y, const char* text, bool highlighted, bool centered) {
+    if (text[0] == 0) return;   // empty direction -- nothing to show, per spec
+    display.setColor(highlighted ? DisplayDriver::LIGHT : DisplayDriver::GREEN);
+    if (highlighted) {
+      int w = display.getTextWidth(text);
+      int hx = centered ? x - w / 2 : (x > display.width() / 2 ? x - w : x);
+      display.fillRect(hx - 1, y - 1, w + 2, 10);
+      display.setColor(DisplayDriver::DARK);
+      display.setCursor(hx, y);
+      display.print(text);
+    } else if (centered) {
+      display.drawTextCentered(x, y, text);
+    } else if (x > display.width() / 2) {
+      display.drawTextRightAlign(x, y, text);
+    } else {
+      display.drawTextLeftAlign(x, y, text);
+    }
+  }
+
+  // Only reachable via the FINISH_CONFIRM screen's "Save/Send" choice now
+  // (see TextInputState::Result), so an empty buffer here means the user
+  // explicitly chose to send/save nothing -- alert and resume editing
+  // (reusing FINISH_CONFIRM's own short-Back "close, resume where I was"
+  // handling), matching the existing compose screens' established
+  // "alert and stay" convention for an empty send attempt, rather than
+  // silently treating it as Cancel.
+  void finish() {
+    if (_state.textLen() == 0) {
+      Str alert = (_purpose == Purpose::RENAME_NODE) ? Str::ENTER_A_NAME
+                : (_purpose == Purpose::ADD_HASHTAG_CHANNEL) ? Str::ENTER_A_NAME
+                : Str::ENTER_A_MESSAGE;
+      _task->showAlert(T(alert), 1200);
+      _state.handleKey(KEY_CANCEL);   // close the confirm screen, resume editing
+      return;
+    }
+
+    char utf8[BUF_CAP * 2];
+    display.translateBlocksToUTF8(utf8, _state.text(), sizeof(utf8));
+
+    switch (_purpose) {
+      case Purpose::RENAME_NODE:             doRename(utf8); break;
+      case Purpose::ADD_HASHTAG_CHANNEL:      doAddHashtag(utf8); break;
+      case Purpose::COMPOSE_CHANNEL_MESSAGE:  doComposeChannel(utf8); break;
+      case Purpose::COMPOSE_CONTACT_MESSAGE:  doComposeContact(utf8); break;
+    }
+  }
+
+  const char* finishActionLabel() const {
+    switch (_purpose) {
+      case Purpose::RENAME_NODE:            return "Save";
+      case Purpose::ADD_HASHTAG_CHANNEL:     return "Add";
+      case Purpose::COMPOSE_CHANNEL_MESSAGE:
+      case Purpose::COMPOSE_CONTACT_MESSAGE:
+      default:                               return "Send";
+    }
+  }
+
+  void doRename(const char* utf8_name) {
+    strncpy(_prefs->node_name, utf8_name, sizeof(_prefs->node_name) - 1);
+    _prefs->node_name[sizeof(_prefs->node_name) - 1] = 0;
+    the_mesh.savePrefs();
+    _nav->pop();
+  }
+
+  void doAddHashtag(const char* utf8_tag) {
+    // Leading '#' stripping: the mandatory punctuation set includes '#'
+    // (unlike the old ASCII_ONLY TextFieldWidget's charset, which never
+    // offered it at all), so a user typing "#test" is now a real,
+    // reachable case, not just defensive padding -- strip ALL leading
+    // '#'s before re-adding exactly one, since stripping only one would
+    // silently reinterpret "##test" as "#test".
+    const char* tag = utf8_tag;
+    while (*tag == '#') tag++;
+    if (*tag == 0) { _task->showAlert(T(Str::ENTER_A_NAME), 1200); return; }
+
+    char full_name[32];
+    int full_len = snprintf(full_name, sizeof(full_name), "#%s", tag);
+    if (full_len >= (int)sizeof(full_name)) {
+      // Reject, don't truncate -- a truncated name would hash differently
+      // than what the user actually typed, silently diverging from what
+      // any other MeshCore client hashing the full name would compute.
+      _task->showAlert(T(Str::NAME_TOO_LONG), 1200);
+      return;
+    }
+
+    uint8_t secret[32];
+    memset(secret, 0, sizeof(secret));
+    mesh::Utils::sha256(secret, 16, (const uint8_t*)full_name, strlen(full_name));
+
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails existing;
+      if (!the_mesh.getChannel(idx, existing) || existing.name[0] == 0) continue;
+      if (strcmp(existing.name, full_name) == 0 ||
+          memcmp(existing.channel.secret, secret, sizeof(secret)) == 0) {
+        _task->showAlert(T(Str::ALREADY_JOINED), 1200);
+        return;
+      }
+    }
+
+    int freeIdx = -1;
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails tmp;
+      if (the_mesh.getChannel(idx, tmp) && tmp.name[0] == 0) { freeIdx = idx; break; }
+    }
+    if (freeIdx < 0) { _task->showAlert(T(Str::CHANNELS_FULL), 1200); return; }
+
+    ChannelDetails details;
+    memset(&details, 0, sizeof(details));
+    strncpy(details.name, full_name, sizeof(details.name) - 1);
+    memcpy(details.channel.secret, secret, sizeof(details.channel.secret));
+
+    if (the_mesh.setChannelAndSave(freeIdx, details) == MyMesh::SetChannelResult::OK) {
+      _task->showAlert(T(Str::CHANNEL_ADDED), 1000);
+      _nav->pop();
+    } else {
+      _task->showAlert(T(Str::SAVE_FAILED), 1200);
+    }
+  }
+
+  void doComposeChannel(const char* utf8_text) {
+    if (the_mesh.sendChannelMessage(_channel_idx, utf8_text)) {
+      _task->showAlert(T(Str::MESSAGE_SENT), 1000);
+      _nav->pop();
+    } else {
+      _task->showAlert(T(Str::SEND_FAILED), 1200);
+      // stay on this screen -- the typed text is still there, so the
+      // operator can retry without retyping it.
+    }
+  }
+
+  void doComposeContact(const char* utf8_text) {
+    if (the_mesh.sendContactMessage(_recipient, utf8_text)) {
+      _task->showAlert(T(Str::MESSAGE_SENT), 1000);
+      _nav->pop();
+    } else {
+      _task->showAlert(T(Str::SEND_FAILED), 1200);
+    }
+  }
+
+  NavStack* _nav;
+  UITask* _task;
+  NodePrefs* _prefs;
+  Purpose _purpose = Purpose::RENAME_NODE;
+  uint8_t _channel_idx = 0;
+  ContactInfo _recipient;
+  char _buf[BUF_CAP];
+  TextInputState _state;
+};
 
 class SplashScreen : public UIScreen {
   UITask* _task;
@@ -603,79 +982,96 @@ private:
   FormScreen _form;
 };
 
-// Compose-and-send flow for a direct contact message -- mirrors
-// ComposeChannelMessageScreen exactly, just targeting a ContactInfo
-// (copied by value at selection time in ContactListScreen, not looked up
-// again by index -- contacts don't have the "stable slot" guarantee
-// channels do, so holding the value directly avoids re-deriving it from
-// a possibly-stale index). Sends via MyMesh::sendContactMessage().
-class ComposeContactMessageScreen : public UIScreen {
-public:
-  ComposeContactMessageScreen(NavStack* nav, UITask* task)
-    : _task(task), _nav(nav),
-      _field(T(Str::FIELD_MESSAGE), _buf, sizeof(_buf)),
-      _send(T(Str::ACTION_SEND), &doSend, this),
-      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
-      _widgets{ &_field, &_send, &_cancel },   // must be set here, not in the body --
-      _form(nav, T(Str::COMPOSE_TITLE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
-    _buf[0] = 0;
-  }
+// Word-wraps 'text' the same way a plain word-wrapping print would, except
+// a message body can now be taller than the space available for it (the
+// screen is only ~4 lines tall) -- so only lines
+// [scroll_line, scroll_line + max_lines) are actually drawn, at (x, y),
+// advancing by line_h per drawn line. Returns the TOTAL line count the
+// full text wraps to (drawn or not), so the caller can clamp scroll_line
+// and decide whether to show "more above/below" indicators.
+//
+// Wraps on spaces greedily, same as any simple word-wrapper, but also
+// treats an embedded '\n' as a forced line break -- messages can contain
+// real line feeds now that DisplayDriver::translateUTF8ToBlocks() stopped
+// silently dropping byte 0x0A (it used to: that byte is neither
+// printable-ASCII (32-126) nor a UTF-8 continuation lead (>=0x80), so the
+// old filter just skipped it, silently flattening every multi-line
+// message onto one line before it ever reached the display). A lone word
+// wider than max_width is left to overflow the right edge rather than
+// hard-broken mid-word -- acceptable on a display this small, and it's
+// the same thing plain print() already did for such a word.
+static int renderScrolledText(DisplayDriver& display, const char* text, int x, int y,
+                               int max_width, int line_h, int scroll_line, int max_lines) {
+  char line[96];
+  int line_len = 0;
+  int line_no = 0;
+  int cy = y;
+  int printed = 0;
+  const char* p = text;
 
-  void reset(const ContactInfo& recipient) {
-    _recipient = recipient;
-    _buf[0] = 0;
-  }
-
-  int render(DisplayDriver& display) override { return _form.render(display); }
-  bool handleInput(char c) override { return _form.handleInput(c); }
-
-private:
-  static void doSend(void* ctx) {
-    ComposeContactMessageScreen* self = (ComposeContactMessageScreen*)ctx;
-
-    char trimmed[sizeof(self->_buf)];
-    strncpy(trimmed, self->_buf, sizeof(trimmed) - 1);
-    trimmed[sizeof(trimmed) - 1] = 0;
-    int n = (int)strlen(trimmed);
-    while (n > 0 && trimmed[n - 1] == ' ') trimmed[--n] = 0;
-
-    if (n == 0) {
-      self->_task->showAlert(T(Str::ENTER_A_MESSAGE), 1200);
-      return;
+  while (*p) {
+    if (*p == '\n') {
+      if (line_no >= scroll_line && printed < max_lines) {
+        line[line_len] = 0;
+        display.setCursor(x, cy);
+        display.print(line);
+        cy += line_h;
+        printed++;
+      }
+      line_no++;
+      line_len = 0;
+      p++;
+      continue;
     }
 
-    // trimmed is still in PolishFont5x7's local codepage (0x80-0x91) --
-    // TextFieldWidget stores exactly what cycleChar() wrote into _buf.
-    // Convert back to real UTF-8 before this leaves the device: the mesh
-    // wire format and MsgLog persistence both expect UTF-8, and every other
-    // MeshCore client (e.g. the Android companion app) can only decode that.
-    char utf8[sizeof(trimmed) * 2];
-    display.translateBlocksToUTF8(utf8, trimmed, sizeof(utf8));
+    const char* word_start = p;
+    while (*p && *p != ' ' && *p != '\n') p++;
+    int word_len = (int)(p - word_start);
+    if (*p == ' ') p++;
 
-    if (the_mesh.sendContactMessage(self->_recipient, utf8)) {
-      self->_task->showAlert(T(Str::MESSAGE_SENT), 1000);
-      self->_nav->pop();
+    char trial[96];
+    int trial_len = line_len;
+    memcpy(trial, line, line_len);
+    if (line_len > 0) trial[trial_len++] = ' ';
+    int copy_len = word_len;
+    if (trial_len + copy_len >= (int)sizeof(trial)) copy_len = sizeof(trial) - 1 - trial_len;
+    if (copy_len > 0) memcpy(trial + trial_len, word_start, copy_len);
+    trial_len += copy_len;
+    trial[trial_len] = 0;
+
+    if (line_len == 0 || display.getTextWidth(trial) <= max_width) {
+      memcpy(line, trial, trial_len + 1);
+      line_len = trial_len;
     } else {
-      self->_task->showAlert(T(Str::SEND_FAILED), 1200);
-      // stay on this screen -- the typed text is still there, so the
-      // operator can retry without retyping it.
+      // doesn't fit -- flush what's built up, start a new line with this word
+      if (line_no >= scroll_line && printed < max_lines) {
+        line[line_len] = 0;
+        display.setCursor(x, cy);
+        display.print(line);
+        cy += line_h;
+        printed++;
+      }
+      line_no++;
+      int cl = word_len;
+      if (cl >= (int)sizeof(line)) cl = sizeof(line) - 1;
+      memcpy(line, word_start, cl);
+      line_len = cl;
     }
   }
 
-  static void doCancel(void* ctx) {
-    ((ComposeContactMessageScreen*)ctx)->_nav->pop();
+  // flush the trailing (possibly empty, if text=="") line
+  if (line_len > 0 || line_no == 0) {
+    if (line_no >= scroll_line && printed < max_lines) {
+      line[line_len] = 0;
+      display.setCursor(x, cy);
+      display.print(line);
+      printed++;
+    }
+    line_no++;
   }
 
-  UITask* _task;
-  NavStack* _nav;
-  ContactInfo _recipient;
-  char _buf[64];
-  TextFieldWidget _field;
-  ActionWidget _send;
-  ActionWidget _cancel;
-  Widget* _widgets[3];
-  FormScreen _form;
-};
+  return line_no;
+}
 
 // Shows the messages durably logged for one contact (MyMesh::
 // getVisibleMessagePage(), backed by DataStore's flash-persisted
@@ -689,11 +1085,20 @@ class ContactMessagesScreen : public UIScreen {
 public:
   ContactMessagesScreen(NavStack* nav, UITask* task) : _nav(nav), _task(task) { memset(&_key, 0, sizeof(_key)); }
 
+  // Line height of the body text, and how many lines fit between the
+  // timestamp row (y=14) and the bottom of the screen -- shared by
+  // render()/handleInput() so scroll clamping always agrees with what's
+  // actually drawn.
+  static const int LINE_H = 8;
+  static const int TEXT_TOP = 25;
+  static const int VISIBLE_LINES = 4;   // (64-25)/8, floor
+
   void setContact(const ContactInfo& contact, const MsgLogKey& key) {
     _contact = contact;
     _key = key;
     display.translateUTF8ToBlocks(_title, contact.name, sizeof(_title));
     _pos = 0; // 0 = newest
+    _scroll_line = 0;
   }
 
   int render(DisplayDriver& display) override {
@@ -739,24 +1144,45 @@ public:
     memcpy(text_scratch, msg.text, text_len);
     text_scratch[text_len] = 0;
 
-    display.setCursor(0, 25);
     display.setColor(DisplayDriver::LIGHT);
     char filtered_msg[sizeof(text_scratch)];
     display.translateUTF8ToBlocks(filtered_msg, text_scratch, sizeof(filtered_msg));
-    display.printWordWrap(filtered_msg, display.width());
+
+    // Reserve a narrow right-edge column for the scroll indicators drawn
+    // below, so a full-width line of text never collides with them.
+    int text_width = display.width() - 10;
+    int total_lines = renderScrolledText(display, filtered_msg, 0, 0, text_width, LINE_H, 0, 0);   // dry run: count only
+    if (_scroll_line > total_lines - VISIBLE_LINES) _scroll_line = total_lines - VISIBLE_LINES;
+    if (_scroll_line < 0) _scroll_line = 0;
+    renderScrolledText(display, filtered_msg, 0, TEXT_TOP, text_width, LINE_H, _scroll_line, VISIBLE_LINES);
+
+    display.setColor(DisplayDriver::GREEN);
+    if (_scroll_line > 0) {
+      display.setCursor(display.width() - 8, TEXT_TOP);
+      display.print("^");
+    }
+    if (_scroll_line + VISIBLE_LINES < total_lines) {
+      display.setCursor(display.width() - 8, TEXT_TOP + (VISIBLE_LINES - 1) * LINE_H);
+      display.print("v");
+    }
 
     return 2000;
   }
 
   bool handleInput(char c) override {
-    if (c == KEY_UP && _pos > 0) { _pos--; return true; }  // newer
+    if (c == KEY_UP && _pos > 0) { _pos--; _scroll_line = 0; return true; }  // newer
     if (c == KEY_DOWN) {
       MsgLogRecord unused;
       int filled = 0, total = 0;
       the_mesh.getVisibleMessagePage(_key, 0, &unused, 0, filled, total);
-      if (_pos < total - 1) { _pos++; return true; } // older
+      if (_pos < total - 1) { _pos++; _scroll_line = 0; return true; } // older
       return true;
     }
+    // Left/Right scroll within a message body taller than the screen --
+    // Up/Down are already taken (switch between messages), and these two
+    // directions are otherwise unused on this screen.
+    if (c == KEY_LEFT) { if (_scroll_line > 0) _scroll_line--; return true; }
+    if (c == KEY_RIGHT) { _scroll_line++; return true; }   // clamped in render()
     if (c == KEY_ENTER) {
       _task->gotoComposeContactMessage(_contact);
       return true;
@@ -771,57 +1197,8 @@ private:
   ContactInfo _contact;
   MsgLogKey _key;
   int _pos = 0;
+  int _scroll_line = 0;
   char _title[32];
-};
-
-// TextFieldWidget on real hardware: rename this node's advert name. Unlike
-// contacts (added via advert/BLE -- there's no legitimate on-device "type a
-// 32-byte pubkey" flow), renaming is a genuine on-device text-entry use case.
-//
-// reload() must be called (by UITask::gotoRenameNode(), below) every time
-// before this screen is pushed, so the field always starts from the current
-// name rather than whatever was left over from a prior edit/cancel.
-class RenameNodeScreen : public UIScreen {
-public:
-  RenameNodeScreen(NavStack* nav, NodePrefs* prefs)
-    : _prefs(prefs), _nav(nav),
-      _field(T(Str::FIELD_NAME), _buf, sizeof(_buf)),
-      _save(T(Str::ACTION_SAVE), &doSave, this),
-      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
-      _widgets{ &_field, &_save, &_cancel },   // must be set here, not in the body --
-      _form(nav, T(Str::MENU_RENAME_NODE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
-    _buf[0] = 0;
-  }
-
-  void reload() {
-    strncpy(_buf, _prefs->node_name, sizeof(_buf) - 1);
-    _buf[sizeof(_buf) - 1] = 0;
-  }
-
-  int render(DisplayDriver& display) override { return _form.render(display); }
-  bool handleInput(char c) override { return _form.handleInput(c); }
-
-private:
-  static void doSave(void* ctx) {
-    RenameNodeScreen* self = (RenameNodeScreen*)ctx;
-    strncpy(self->_prefs->node_name, self->_buf, sizeof(self->_prefs->node_name) - 1);
-    self->_prefs->node_name[sizeof(self->_prefs->node_name) - 1] = 0;
-    the_mesh.savePrefs();
-    self->_nav->pop();
-  }
-
-  static void doCancel(void* ctx) {
-    ((RenameNodeScreen*)ctx)->_nav->pop();
-  }
-
-  NodePrefs* _prefs;
-  NavStack* _nav;
-  char _buf[32];   // matches NodePrefs::node_name's declared size
-  TextFieldWidget _field;
-  ActionWidget _save;
-  ActionWidget _cancel;
-  Widget* _widgets[3];
-  FormScreen _form;
 };
 
 // Live contact list read straight from the_mesh (BaseChatMesh) each render --
@@ -937,11 +1314,17 @@ public:
   // requires the real ChannelDetails/slot, not the sha256(secret) digest
   // MsgLogKey history is keyed by) -- kept alongside the key rather than
   // re-deriving one from the other.
+  // See ContactMessagesScreen's identical constants for why these values.
+  static const int LINE_H = 8;
+  static const int TEXT_TOP = 25;
+  static const int VISIBLE_LINES = 4;
+
   void setChannel(uint8_t channel_idx, const MsgLogKey& key, const char* channel_name) {
     _channel_idx = channel_idx;
     _key = key;
     display.translateUTF8ToBlocks(_title, channel_name, sizeof(_title));
     _pos = 0; // 0 = newest
+    _scroll_line = 0;
   }
 
   int render(DisplayDriver& display) override {
@@ -989,17 +1372,33 @@ public:
     memcpy(text_scratch, msg.text, text_len);
     text_scratch[text_len] = 0;
 
-    display.setCursor(0, 25);
     display.setColor(DisplayDriver::LIGHT);
     char filtered_msg[sizeof(text_scratch)];
     display.translateUTF8ToBlocks(filtered_msg, text_scratch, sizeof(filtered_msg));
-    display.printWordWrap(filtered_msg, display.width());
+
+    // Reserve a narrow right-edge column for the scroll indicators drawn
+    // below, so a full-width line of text never collides with them.
+    int text_width = display.width() - 10;
+    int total_lines = renderScrolledText(display, filtered_msg, 0, 0, text_width, LINE_H, 0, 0);   // dry run: count only
+    if (_scroll_line > total_lines - VISIBLE_LINES) _scroll_line = total_lines - VISIBLE_LINES;
+    if (_scroll_line < 0) _scroll_line = 0;
+    renderScrolledText(display, filtered_msg, 0, TEXT_TOP, text_width, LINE_H, _scroll_line, VISIBLE_LINES);
+
+    display.setColor(DisplayDriver::GREEN);
+    if (_scroll_line > 0) {
+      display.setCursor(display.width() - 8, TEXT_TOP);
+      display.print("^");
+    }
+    if (_scroll_line + VISIBLE_LINES < total_lines) {
+      display.setCursor(display.width() - 8, TEXT_TOP + (VISIBLE_LINES - 1) * LINE_H);
+      display.print("v");
+    }
 
     return 2000;
   }
 
   bool handleInput(char c) override {
-    if (c == KEY_UP && _pos > 0) { _pos--; return true; }  // newer
+    if (c == KEY_UP && _pos > 0) { _pos--; _scroll_line = 0; return true; }  // newer
     if (c == KEY_DOWN) {
       // Query total_visible cheaply (max_out=0 -- no buffer touched) just
       // to bound the scroll; getVisibleMessagePage() always does a full
@@ -1008,9 +1407,13 @@ public:
       MsgLogRecord unused;
       int filled = 0, total = 0;
       the_mesh.getVisibleMessagePage(_key, 0, &unused, 0, filled, total);
-      if (_pos < total - 1) { _pos++; return true; } // older
+      if (_pos < total - 1) { _pos++; _scroll_line = 0; return true; } // older
       return true;
     }
+    // Left/Right scroll within a message body taller than the screen --
+    // Up/Down are already taken (switch between messages).
+    if (c == KEY_LEFT) { if (_scroll_line > 0) _scroll_line--; return true; }
+    if (c == KEY_RIGHT) { _scroll_line++; return true; }   // clamped in render()
     if (c == KEY_ENTER) {
       _task->gotoComposeChannelMessage(_channel_idx);
       return true;
@@ -1024,96 +1427,9 @@ private:
   UITask* _task;
   uint8_t _channel_idx = 0;
   MsgLogKey _key;
+  int _scroll_line = 0;
   int _pos = 0;
   char _title[32];
-};
-
-// Compose-and-send flow for a channel: TextFieldWidget + Send/Cancel
-// ActionWidgets, mirrors AddHashtagChannelScreen's shape but uses the
-// default Charset::FULL (a real message body should allow Polish
-// glyphs, unlike a hashtag name that gets sha256()'d/stored as UTF-8 --
-// see Widgets.h's Charset comment). reset() must be called (by
-// UITask::gotoComposeChannelMessage(), below) every time before this
-// screen is pushed, so the field always starts blank and targets the
-// right channel, not whatever was left over from a prior attempt.
-//
-// Sending goes straight through MyMesh::sendChannelMessage() --
-// BaseChatMesh::sendGroupMessage() under the hood, the same primitive
-// CMD_SEND_CHANNEL_TXT_MSG's existing companion-protocol handler already
-// uses. sendChannelMessage() also appends the sent text to this device's
-// own message-history log (flagged MSG_LOG_FLAG_OUTGOING, same per-source
-// cap as received messages -- see MsgLog.h) and queues it for the
-// companion app to pick up next time it connects, so it shows up in both
-// ChannelMessagesScreen and the Android app.
-class ComposeChannelMessageScreen : public UIScreen {
-public:
-  ComposeChannelMessageScreen(NavStack* nav, UITask* task)
-    : _task(task), _nav(nav),
-      _field(T(Str::FIELD_MESSAGE), _buf, sizeof(_buf)),
-      _send(T(Str::ACTION_SEND), &doSend, this),
-      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
-      _widgets{ &_field, &_send, &_cancel },   // must be set here, not in the body --
-      _form(nav, T(Str::COMPOSE_TITLE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
-    _buf[0] = 0;
-  }
-
-  void reset(uint8_t channel_idx) {
-    _channel_idx = channel_idx;
-    _buf[0] = 0;
-  }
-
-  int render(DisplayDriver& display) override { return _form.render(display); }
-  bool handleInput(char c) override { return _form.handleInput(c); }
-
-private:
-  static void doSend(void* ctx) {
-    ComposeChannelMessageScreen* self = (ComposeChannelMessageScreen*)ctx;
-
-    // TextFieldWidget's own commit path (KEY_ENTER while editing) already
-    // rtrim()s _buf; trim defensively here too in case doSend() is ever
-    // reached without going through that path first.
-    char trimmed[sizeof(self->_buf)];
-    strncpy(trimmed, self->_buf, sizeof(trimmed) - 1);
-    trimmed[sizeof(trimmed) - 1] = 0;
-    int n = (int)strlen(trimmed);
-    while (n > 0 && trimmed[n - 1] == ' ') trimmed[--n] = 0;
-
-    if (n == 0) {
-      self->_task->showAlert(T(Str::ENTER_A_MESSAGE), 1200);
-      return;
-    }
-
-    // trimmed is still in PolishFont5x7's local codepage (0x80-0x91) --
-    // TextFieldWidget stores exactly what cycleChar() wrote into _buf.
-    // Convert back to real UTF-8 before this leaves the device: the mesh
-    // wire format and MsgLog persistence both expect UTF-8, and every other
-    // MeshCore client (e.g. the Android companion app) can only decode that.
-    char utf8[sizeof(trimmed) * 2];
-    display.translateBlocksToUTF8(utf8, trimmed, sizeof(utf8));
-
-    if (the_mesh.sendChannelMessage(self->_channel_idx, utf8)) {
-      self->_task->showAlert(T(Str::MESSAGE_SENT), 1000);
-      self->_nav->pop();
-    } else {
-      self->_task->showAlert(T(Str::SEND_FAILED), 1200);
-      // stay on this screen -- the typed text is still there, so the
-      // operator can retry without retyping it.
-    }
-  }
-
-  static void doCancel(void* ctx) {
-    ((ComposeChannelMessageScreen*)ctx)->_nav->pop();
-  }
-
-  UITask* _task;
-  NavStack* _nav;
-  uint8_t _channel_idx = 0;
-  char _buf[64];
-  TextFieldWidget _field;
-  ActionWidget _send;
-  ActionWidget _cancel;
-  Widget* _widgets[3];
-  FormScreen _form;
 };
 
 // Mirrors ContactListScreen, but unlike contacts, channel slots can have
@@ -1236,129 +1552,6 @@ private:
   UITask* _task;
   int _slots[MAX_GROUP_CHANNELS];
   int _sel = 0, _top = 0;
-};
-
-// Hashtag-channel "join/create" flow. Mirrors RenameNodeScreen's
-// TextFieldWidget/ActionWidget shape, but MUST use Charset::ASCII_ONLY, not
-// the default -- the typed name gets sha256()'d and stored as the channel's
-// real UTF-8 name, and PolishFont5x7's 0x80-0x91 glyphs are a private
-// single-byte codepage, not UTF-8 (see Widgets.h's Charset comment). The
-// leading '#' is prepended by doSave(), not typed -- the field only ever
-// holds the bare tag text (e.g. "test").
-//
-// reset() must be called (by UITask::gotoAddHashtagChannel(), below) every
-// time before this screen is pushed, so the field always starts blank
-// rather than whatever was left over from a prior attempt.
-class AddHashtagChannelScreen : public UIScreen {
-public:
-  AddHashtagChannelScreen(NavStack* nav, UITask* task)
-    : _task(task), _nav(nav),
-      _field(T(Str::FIELD_TAG), _buf, sizeof(_buf), Charset::ASCII_ONLY),
-      _save(T(Str::ACTION_SAVE), &doSave, this),
-      _cancel(T(Str::ACTION_CANCEL), &doCancel, this),
-      _widgets{ &_field, &_save, &_cancel },   // must be set here, not in the body --
-      _form(nav, T(Str::ADD_CHANNEL_TITLE), _widgets, 3) { // _form's ctor reads _widgets[i] immediately
-    _buf[0] = 0;
-  }
-
-  void reset() { _buf[0] = 0; }
-
-  int render(DisplayDriver& display) override { return _form.render(display); }
-  bool handleInput(char c) override { return _form.handleInput(c); }
-
-private:
-  static void doSave(void* ctx) {
-    AddHashtagChannelScreen* self = (AddHashtagChannelScreen*)ctx;
-
-    // TextFieldWidget's own commit path (KEY_ENTER while editing) already
-    // rtrim()s _buf; this screen also trims defensively in case doSave()
-    // is ever reached without going through that path first.
-    char trimmed[sizeof(self->_buf)];
-    strncpy(trimmed, self->_buf, sizeof(trimmed) - 1);
-    trimmed[sizeof(trimmed) - 1] = 0;
-    int n = (int)strlen(trimmed);
-    while (n > 0 && trimmed[n - 1] == ' ') trimmed[--n] = 0;
-
-    if (n == 0) {
-      self->_task->showAlert(T(Str::ENTER_A_NAME), 1200);
-      return;
-    }
-
-    // Defensive-only: neither charset (FULL or ASCII_ONLY) includes '#', so
-    // a handheld user cannot type a leading '#' through this screen today.
-    // Kept in case this same save logic is ever reached from a future
-    // programmatic entry point -- strip ALL leading '#'s before re-adding
-    // exactly one, since stripping only one would silently reinterpret
-    // "##test" as "#test".
-    char* tag = trimmed;
-    while (*tag == '#') tag++;
-
-    char full_name[32];
-    int full_len = snprintf(full_name, sizeof(full_name), "#%s", tag);
-    if (full_len >= (int)sizeof(full_name)) {
-      // Reject, don't truncate -- a truncated name would hash differently
-      // than what the user actually typed, silently diverging from what
-      // any other MeshCore client hashing the full name would compute.
-      self->_task->showAlert(T(Str::NAME_TOO_LONG), 1200);
-      return;
-    }
-
-    uint8_t secret[32];
-    memset(secret, 0, sizeof(secret));
-    mesh::Utils::sha256(secret, 16, (const uint8_t*)full_name, strlen(full_name));
-
-    // Duplicate check: same name or same derived secret means "already
-    // joined" -- don't consume another slot.
-    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
-      ChannelDetails existing;
-      if (!the_mesh.getChannel(idx, existing) || existing.name[0] == 0) continue;
-      if (strcmp(existing.name, full_name) == 0 ||
-          memcmp(existing.channel.secret, secret, sizeof(secret)) == 0) {
-        self->_task->showAlert(T(Str::ALREADY_JOINED), 1200);
-        return;
-      }
-    }
-
-    // First empty slot wins (matches docs/companion_protocol.md's Channel
-    // Lifecycle section).
-    int freeIdx = -1;
-    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
-      ChannelDetails tmp;
-      if (the_mesh.getChannel(idx, tmp) && tmp.name[0] == 0) { freeIdx = idx; break; }
-    }
-    if (freeIdx < 0) {
-      self->_task->showAlert(T(Str::CHANNELS_FULL), 1200);
-      return;
-    }
-
-    ChannelDetails details;
-    memset(&details, 0, sizeof(details));
-    strncpy(details.name, full_name, sizeof(details.name) - 1);
-    memcpy(details.channel.secret, secret, sizeof(details.channel.secret));
-
-    if (the_mesh.setChannelAndSave(freeIdx, details) == MyMesh::SetChannelResult::OK) {
-      self->_task->showAlert(T(Str::CHANNEL_ADDED), 1000);
-      self->_nav->pop();
-    } else {
-      // setChannelAndSave() has already rolled back any in-RAM mutation on
-      // failure -- safe to report a plain error and stay on this screen so
-      // the attempt isn't silently lost.
-      self->_task->showAlert(T(Str::SAVE_FAILED), 1200);
-    }
-  }
-
-  static void doCancel(void* ctx) {
-    ((AddHashtagChannelScreen*)ctx)->_nav->pop();
-  }
-
-  UITask* _task;
-  NavStack* _nav;
-  char _buf[26];   // "#" + up to 25 chars still fits ChannelDetails::name[32]-1
-  TextFieldWidget _field;
-  ActionWidget _save;
-  ActionWidget _cancel;
-  Widget* _widgets[3];
-  FormScreen _form;
 };
 
 class MsgPreviewScreen : public UIScreen {
@@ -1491,21 +1684,13 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   contact_detail = new ContactDetailScreen(&_nav, this);
   contact_list = new ContactListScreen(&_nav, (ContactDetailScreen*)contact_detail, &rtc_clock);
   contact_messages = new ContactMessagesScreen(&_nav, this);
-  compose_contact_message = new ComposeContactMessageScreen(&_nav, this);
   channel_messages = new ChannelMessagesScreen(&_nav, this);
-  compose_channel_message = new ComposeChannelMessageScreen(&_nav, this);
-  add_hashtag_channel = new AddHashtagChannelScreen(&_nav, this);
   channel_list = new ChannelListScreen(&_nav, (ChannelMessagesScreen*)channel_messages, this);
-  rename_node = new RenameNodeScreen(&_nav, node_prefs);
+  text_editor = new HierarchicalTextEditorScreen(&_nav, this, node_prefs);
   font_test = new FontTestScreen(this);   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
 
-  static MenuItem contacts_items[] = {
-    { T(Str::VIEW_ALL), contact_list },
-  };
-  contacts_menu = new ListMenuScreen(&_nav, T(Str::MENU_CONTACTS), contacts_items, 1);
-
   static MenuItem root_items[] = {
-    { T(Str::MENU_CONTACTS),    nullptr,       nullptr,          nullptr },   // target filled in below (contacts_menu not known until now)
+    { T(Str::MENU_CONTACTS),    nullptr,       nullptr,          nullptr },   // target filled in below (contact_list not known until now)
     { T(Str::MENU_CHANNELS),    nullptr,       nullptr,          nullptr },   // target filled in below (channel_list not known until now)
     { T(Str::MENU_ADVERTS),     nullptr,       act_adverts,      this },
     { T(Str::MENU_RADIO),       nullptr,       act_radio,        this },
@@ -1516,7 +1701,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
     { T(Str::MENU_TOOLS),       nullptr,       act_tools,        this },
     { T(Str::MENU_SHUTDOWN),    nullptr,       act_shutdown,     this },
   };
-  root_items[0].target = contacts_menu;
+  root_items[0].target = contact_list;   // Contacts goes straight into the list now -- no "View all" submenu layer (mirrors Channels below)
   root_items[1].target = channel_list;   // Channels goes straight into the list now -- no "View all" submenu layer
   menu = new ListMenuScreen(&_nav, T(Str::MAIN_MENU), root_items, 10);
 
@@ -1629,23 +1814,29 @@ void UITask::gotoDummyScreen(const char* title) {
 }
 
 void UITask::gotoRenameNode() {
-  ((RenameNodeScreen *) rename_node)->reload();   // always start from the current name, not a stale edit
-  _nav.push(rename_node);
+  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
+  ed->reset(HierarchicalTextEditorScreen::Purpose::RENAME_NODE, _node_prefs->node_name, sizeof(_node_prefs->node_name) - 1);
+  _nav.push(text_editor);
 }
 
 void UITask::gotoAddHashtagChannel() {
-  ((AddHashtagChannelScreen *) add_hashtag_channel)->reset();   // always start blank, not a stale attempt
-  _nav.push(add_hashtag_channel);
+  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
+  ed->reset(HierarchicalTextEditorScreen::Purpose::ADD_HASHTAG_CHANNEL, nullptr, 25);   // "#" + up to 25 chars still fits ChannelDetails::name[32]-1
+  _nav.push(text_editor);
 }
 
 void UITask::gotoComposeChannelMessage(uint8_t channel_idx) {
-  ((ComposeChannelMessageScreen *) compose_channel_message)->reset(channel_idx);   // always start blank, not a stale attempt
-  _nav.push(compose_channel_message);
+  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
+  ed->reset(HierarchicalTextEditorScreen::Purpose::COMPOSE_CHANNEL_MESSAGE, nullptr, 64);
+  ed->setChannelIdx(channel_idx);
+  _nav.push(text_editor);
 }
 
 void UITask::gotoComposeContactMessage(const ContactInfo& recipient) {
-  ((ComposeContactMessageScreen *) compose_contact_message)->reset(recipient);   // always start blank, not a stale attempt
-  _nav.push(compose_contact_message);
+  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
+  ed->reset(HierarchicalTextEditorScreen::Purpose::COMPOSE_CONTACT_MESSAGE, nullptr, 64);
+  ed->setRecipient(recipient);
+  _nav.push(text_editor);
 }
 
 void UITask::gotoContactMessages(const ContactInfo& contact) {
@@ -1695,11 +1886,21 @@ bool UITask::isButtonPressed() const {
 void UITask::loop() {
   char c = 0;
 #if UI_HAS_JOYSTICK
+  // Only arm OK's double-click detection while the current screen actually
+  // wants it (e.g. the text editor's root menu) -- keeps every other OK
+  // press in the UI resolving instantly instead of paying the multi-click
+  // window's delay. See UIScreen::wantsOkDoubleClick()/KEY_ENTER_DOUBLE.
+  UIScreen* topScreen = _nav.current();
+  user_btn.setMultiClickWindow(topScreen && topScreen->wantsOkDoubleClick()
+                                  ? MomentaryButton::DEFAULT_MULTI_CLICK_WINDOW_MS : 0);
+
   int ev = user_btn.check();
   if (ev == BUTTON_EVENT_CLICK) {
     c = checkDisplayOn(KEY_ENTER);
   } else if (ev == BUTTON_EVENT_LONG_PRESS) {
     c = handleLongPress(KEY_ENTER);  // REVISIT: could be mapped to different key code
+  } else if (ev == BUTTON_EVENT_DOUBLE_CLICK) {
+    c = checkDisplayOn(KEY_ENTER_DOUBLE);
   }
   ev = joystick_left.check();
   if (ev == BUTTON_EVENT_CLICK) {
@@ -1728,6 +1929,8 @@ void UITask::loop() {
   ev = back_btn.check();
   if (ev == BUTTON_EVENT_CLICK) {
     c = checkDisplayOn(KEY_CANCEL);
+  } else if (ev == BUTTON_EVENT_LONG_PRESS) {
+    c = handleLongPress(KEY_CANCEL);
   } else if (ev == BUTTON_EVENT_TRIPLE_CLICK) {
     c = handleTripleClick(KEY_SELECT);
   }
@@ -1860,8 +2063,15 @@ char UITask::checkDisplayOn(char c) {
 char UITask::handleLongPress(char c) {
   if (millis() - ui_started_at < 8000) {   // long press in first 8 seconds since startup -> CLI/rescue
     the_mesh.enterCLIRescue();
-    c = 0;   // consume event
+    return 0;   // consume event
   }
+  // OK/Back get their own distinct long-press codes so a screen can tell a
+  // long press apart from a short one (e.g. the hierarchical text editor's
+  // space-vs-mode-menu and back-vs-exit distinctions) -- everything else
+  // (the four directions) intentionally still collapses to its own
+  // short-press code, since nothing needs that distinction.
+  if (c == KEY_ENTER) return KEY_ENTER_LONG;
+  if (c == KEY_CANCEL) return KEY_CANCEL_LONG;
   return c;
 }
 

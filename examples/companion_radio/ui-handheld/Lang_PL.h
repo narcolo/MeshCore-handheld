@@ -44,7 +44,6 @@ inline const char* T(Str s) {
     case Str::MENU_TOOLS:       return "Narz" "\x84" "dzia";
     case Str::MENU_SHUTDOWN:    return "Wy" "\x86" "\x80" "cz";
     case Str::MAIN_MENU:        return "Menu g" "\x86" "\x90" "wne";
-    case Str::VIEW_ALL:         return "Poka" "\x8E" " wszystkie";
 
     case Str::CHANNELS_TITLE:   return "Kana" "\x86" "y";
     case Str::ADD_CHANNEL_ROW:  return "+ Dodaj kana" "\x86";
@@ -121,6 +120,12 @@ inline const char* T(Str s) {
     case Str::ENTER_A_MESSAGE:  return "Podaj wiadomo" "\x8A" "\x82";
     case Str::MESSAGE_SENT:     return "Wiadomo" "\x8A" "\x82 wys" "\x86" "ana";
     case Str::SEND_FAILED:      return "B" "\x86" "\x80" "d wysy" "\x86" "ki";
+
+    case Str::TEXT_FULL:        return "Tekst pe" "\x86" "ny";
+    case Str::MODE_LOWER:       return "abc";
+    case Str::MODE_UPPER:       return "ABC";
+    case Str::MODE_DIGITS:      return "123";
+    case Str::MODE_PUNCT:       return "?!";
   }
   return "?";
 }
