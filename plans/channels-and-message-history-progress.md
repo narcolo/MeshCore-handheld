@@ -450,8 +450,6 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
   landing it. Implementing it now, autonomously, without the same
   cross-checking rigor the plan itself went through, was judged too
   risky for code that governs a real device's boot/identity behavior.
-- **`saveContacts()` hardening** — same pattern as `saveChannels()`,
-  mechanical but not yet done.
 - **`ChannelListScreen`'s slot-mapping test** — logic manually verified
   against the plan's exact scenario but not covered by an automated test;
   would need a fake/mockable `MyMesh` (the native test env doesn't
@@ -462,13 +460,11 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
 1. Confirm the slot-count (24) decision against real
    `getStorageUsedKb()`/`getStorageTotalKb()` measurement with the other
    three ExtraFS stores populated, and adjust if needed.
-2. `saveContacts()` hardening (mechanical repeat of `saveChannels()`'s
-   fix, already scoped in the plan).
-3. The filesystem adapter abstraction (plan Part E) — unlocks
+2. The filesystem adapter abstraction (plan Part E) — unlocks
    fault-injected tests for the message-history file-I/O layer itself
    (not just the pure record format) and a real `ChannelListScreen`
    slot-mapping test.
-4. Part C's remaining transport completion work
+3. Part C's remaining transport completion work
    (`writeFrameChecked()`/`tryEnqueue()`/a completion-tracking FIFO with
    retry) — self-contained, no dependency on the contested preference
    state machine. Note: the core "don't lose a message before the app
@@ -477,6 +473,6 @@ New files `examples/companion_radio/MsgLog.h`/`.cpp`; changes to
    `_serial->writeFrame()`); what's still missing is confirming the app
    actually *received* it before deleting — today a message is deleted
    optimistically the moment it's written to the wire, not on any ack.
-5. Resolve the platform-capability guard and identity-recovery status
+4. Resolve the platform-capability guard and identity-recovery status
    for preferences (critique round 36), then implement the reset state
    machine.
