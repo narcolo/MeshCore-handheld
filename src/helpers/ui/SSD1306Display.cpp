@@ -1,4 +1,5 @@
 #include "SSD1306Display.h"
+#include <Fonts/TomThumb.h>
 
 bool SSD1306Display::i2c_probe(TwoWire& wire, uint8_t addr) {
   wire.beginTransmission(addr);
@@ -67,6 +68,13 @@ void SSD1306Display::setCursor(int x, int y) {
 
 void SSD1306Display::print(const char* str) {
   display.print(str);
+}
+
+void SSD1306Display::setCompactFont(bool enable) {
+  // NULL restores Adafruit_GFX's classic built-in font -- this class never
+  // calls setFont() itself, so that's already this board's normal font.
+  // (PolishSSD1306Display overrides this to restore &PolishFont5x7 instead.)
+  display.setFont(enable ? &TomThumb : NULL);
 }
 
 void SSD1306Display::fillRect(int x, int y, int w, int h) {

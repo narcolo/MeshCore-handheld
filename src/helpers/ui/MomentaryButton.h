@@ -23,6 +23,8 @@ class MomentaryButton {
   bool isPressed(int level) const;
 
 public:
+  static const int DEFAULT_MULTI_CLICK_WINDOW_MS = 280;
+
   MomentaryButton(int8_t pin, int long_press_mills=0, bool reverse=false, bool pulldownup=false, bool multiclick=true);
   MomentaryButton(int8_t pin, int long_press_mills, int analog_threshold);
   void begin();
@@ -30,4 +32,12 @@ public:
   void cancelClick();  // suppress next BUTTON_EVENT_CLICK (if already in DOWN state)
   uint8_t getPin() { return _pin; }
   bool isPressed() const;
+
+  // Runtime toggle for double/triple-click detection, on top of whatever
+  // 'multiclick' the constructor was given. Lets a caller arm the window
+  // only while some particular screen is showing (see UIScreen::
+  // wantsOkDoubleClick()) instead of paying the click-delay cost for every
+  // press for this button's whole lifetime. 0 disables detection (clicks
+  // resolve immediately); DEFAULT_MULTI_CLICK_WINDOW_MS restores it.
+  void setMultiClickWindow(int ms) { _multi_click_window = ms; }
 };

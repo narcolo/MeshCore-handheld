@@ -22,6 +22,13 @@ public:
   virtual void setTextSize(int sz) = 0;
   virtual void setColor(Color c) = 0;
   virtual void setCursor(int x, int y) = 0;
+  // Switches to (or back from) a smaller font meant for compact status/
+  // hint lines -- setTextSize() can't help here since a GFXfont's glyph
+  // bitmaps are already at their native minimum size at scale 1, so
+  // fitting more into one line needs an actual smaller font, not a
+  // smaller scale. Default: no such font available, stays on the normal
+  // one -- override where a board actually has one (see SSD1306Display).
+  virtual void setCompactFont(bool enable) { }
   virtual void print(const char* str) = 0;
   virtual void printWordWrap(const char* str, int max_width) { print(str); }   // fallback to basic print() if no override
   virtual void fillRect(int x, int y, int w, int h) = 0;
@@ -48,7 +55,12 @@ public:
     size_t j = 0;
     for (size_t i = 0; src[i] != 0 && j < dest_size - 1; i++) {
       unsigned char c = (unsigned char)src[i];
-      if (c >= 32 && c <= 126) {
+      if (c == '\n') {
+        dest[j++] = c;  // real line feed -- print()/write() already handle it as a line break;
+                         // it's neither printable-ASCII nor a UTF-8 lead byte, so without this
+                         // case it fell through both branches below and was silently dropped,
+                         // flattening every multi-line message onto one line.
+      } else if (c >= 32 && c <= 126) {
         dest[j++] = c;  // ASCII printable
       } else if (c >= 0x80) {
         dest[j++] = '\xDB';  // CP437 full block █

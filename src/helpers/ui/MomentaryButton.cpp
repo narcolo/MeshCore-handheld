@@ -1,19 +1,17 @@
 #include "MomentaryButton.h"
 
-#define MULTI_CLICK_WINDOW_MS  280
-
-MomentaryButton::MomentaryButton(int8_t pin, int long_press_millis, bool reverse, bool pulldownup, bool multiclick) { 
+MomentaryButton::MomentaryButton(int8_t pin, int long_press_millis, bool reverse, bool pulldownup, bool multiclick) {
   _pin = pin;
   _reverse = reverse;
   _pull = pulldownup;
-  down_at = 0; 
+  down_at = 0;
   prev = _reverse ? HIGH : LOW;
   cancel = 0;
   _long_millis = long_press_millis;
   _threshold = 0;
   _click_count = 0;
   _last_click_time = 0;
-  _multi_click_window = multiclick ? MULTI_CLICK_WINDOW_MS : 0;
+  _multi_click_window = multiclick ? DEFAULT_MULTI_CLICK_WINDOW_MS : 0;
   _pending_click = false;
 }
 
@@ -28,7 +26,7 @@ MomentaryButton::MomentaryButton(int8_t pin, int long_press_millis, int analog_t
   _threshold = analog_threshold;
   _click_count = 0;
   _last_click_time = 0;
-  _multi_click_window = MULTI_CLICK_WINDOW_MS;
+  _multi_click_window = DEFAULT_MULTI_CLICK_WINDOW_MS;
   _pending_click = false;
 }
 
