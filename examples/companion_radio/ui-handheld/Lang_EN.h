@@ -83,9 +83,6 @@ inline const char* T(Str s) {
     case Str::SENSOR_UNKNOWN:     return "unk";
     case Str::SENSOR_GPS:         return "gps";
 
-    case Str::NOT_IMPLEMENTED:  return "not implemented yet";
-    case Str::BACK_RETURN:      return "Back: return";
-
     case Str::COMPOSE_TITLE:    return "New message";
     case Str::FIELD_MESSAGE:    return "Message";
     case Str::ACTION_SEND:      return "Send";
@@ -98,6 +95,12 @@ inline const char* T(Str s) {
     case Str::MODE_UPPER:       return "ABC";
     case Str::MODE_DIGITS:      return "123";
     case Str::MODE_PUNCT:       return "?!";
+
+    case Str::RADIO_QUICK_SETUP: return "Quick setup";
+    case Str::RADIO_ADVANCED:    return "Advanced";
+    case Str::RADIO_APPLY_PRESET: return "Apply preset?";
+    case Str::RADIO_APPLY:       return "Apply";
+    case Str::RADIO_APPLIED:     return "Applied";
   }
   return "?";
 }

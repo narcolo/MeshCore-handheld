@@ -165,6 +165,8 @@ protected:
 
 public:
   void savePrefs() { _store->savePrefs(_prefs, sensors.node_lat, sensors.node_lon); }
+  uint32_t getStorageUsedKb() const { return _store->getStorageUsedKb(); }
+  uint32_t getStorageTotalKb() const { return _store->getStorageTotalKb(); }
 
   // Shared by CMD_SET_CHANNEL and AddHashtagChannelScreen (ui-handheld) --
   // exactly one place mutates a channel slot and persists it, with the same
