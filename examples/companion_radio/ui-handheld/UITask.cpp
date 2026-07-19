@@ -5,6 +5,8 @@
 #include "Nav.h"
 #include "Widgets.h"
 #include "Lang.h"
+#include "RadioPresets.h"
+#include <math.h>
 #ifdef WIFI_SSID
   #include <WiFi.h>
 #endif
@@ -36,6 +38,17 @@ static const char* pressLabel() {
 
 #include "icons.h"
 #include "TextInputState.h"
+
+// Width any screen's own top-right corner content (a page counter, a mode
+// tag, ...) needs to stay clear of, now that the battery indicator is
+// drawn centrally on top of every screen (see renderBatteryIndicator()
+// further down). Icon + cap + margin only -- the muted-buzzer icon that
+// used to sit a further 9px to the left of the battery icon (needing a
+// wider 29px gutter to clear) was removed from the UI entirely (2026-07-18,
+// Alex asked for it gone everywhere). The mute *feature* itself
+// (toggleBuzzer(), NodePrefs::buzzer_quiet) is unaffected -- only this
+// visual indicator is gone, so the gutter shrinks back to icon-only width.
+static const int BATTERY_GUTTER_WIDTH = 22;
 
 // ---------------------------------------------------------------------
 // HierarchicalTextEditorScreen -- the four-direction joystick text editor.
@@ -102,7 +115,7 @@ public:
                 : Str::MODE_LOWER;
     snprintf(modeTag, sizeof(modeTag), "%s %s", langTag, T(modeStr));
     display.setColor(DisplayDriver::GREEN);
-    display.drawTextRightAlign(display.width(), 0, modeTag);
+    display.drawTextRightAlign(display.width() - BATTERY_GUTTER_WIDTH, 0, modeTag);
 
     // Show the tail of the typed text (it only ever grows at the end),
     // so newly-typed characters near the end stay visible once the line
@@ -129,7 +142,7 @@ public:
     }
     const char* text = previewBuf;
     int total = (int)strlen(text);
-    int textAreaWidth = display.width() - display.getTextWidth(modeTag) - 4;
+    int textAreaWidth = display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(modeTag) - 4;
     int start = total;
     while (start > 0 && display.getTextWidth(text + start - 1) <= textAreaWidth) start--;
     display.setColor(DisplayDriver::LIGHT);
@@ -154,10 +167,10 @@ public:
     drawDirOption(display, display.width() - 2, 31, right, rightHl, false);
 
     // Bottom status hint -- what OK/Back do right now. Printed in the
-    // compact TomThumb font (see DisplayDriver::setCompactFont()) instead
-    // of this screen's normal font -- PolishFont5x7/the classic font are
-    // both too wide to fit "hold=mode" alongside the rest on one 128px
-    // row; TomThumb's ~4px advance leaves plenty of room.
+    // compact font (see DisplayDriver::setCompactFont()) instead of this
+    // screen's normal font -- PolishFont5x7/the classic font are both too
+    // wide to fit "hold=mode" alongside the rest on one 128px row; the
+    // compact font's ~4px advance leaves plenty of room.
     const char* hint;
     switch (_state.phase()) {
       case KbPhase::CHAR_SELECTED:    hint = "OK=insert  long=accent"; break;
@@ -176,11 +189,12 @@ public:
     display.fillRect(0, 56, display.width(), display.height() - 56);
     display.setColor(DisplayDriver::DARK);
     // y=63 (the screen's last row), not 56 -- unlike PolishFont5x7 (authored
-    // with yOffset=0 specifically to fake top-left-origin positioning),
-    // TomThumb is a normal baseline-anchored GFXfont: setCursor(x,y) here
-    // means "y is the text baseline", and its glyphs extend upward from
-    // there (as much as 5px) but never *below* the baseline, so anchoring
-    // at the last row draws entirely inside the bar above with no clipping.
+    // with yOffset=0 specifically to fake top-left-origin positioning), the
+    // compact font is a normal baseline-anchored GFXfont: setCursor(x,y)
+    // here means "y is the text baseline", and its glyphs extend upward from
+    // there (as much as 5px for the plain-ASCII hint text printed here) but
+    // never *below* the baseline, so anchoring at the last row draws
+    // entirely inside the bar above with no clipping.
     display.setCompactFont(true);
     display.setCursor(0, 63);
     display.print(hint);
@@ -467,11 +481,67 @@ public:
   }
 };
 
+// Draws one side of a binary Apply/Cancel-style choice, centered at cx,
+// inverted (light bg, dark text) when highlighted -- shared by
+// RadioApplyConfirmScreen and TimeScreen's inline confirm, both of which
+// lay the two choices out side by side on one row (cx = each choice's own
+// horizontal center), navigated with Left/Right.
+static void drawChoice(DisplayDriver& display, int cx, int y, const char* label, bool highlighted) {
+  int w = display.getTextWidth(label);
+  if (highlighted) {
+    display.setColor(DisplayDriver::LIGHT);
+    display.fillRect(cx - w / 2 - 3, y - 1, w + 6, 10);
+    display.setColor(DisplayDriver::DARK);
+  } else {
+    display.setColor(DisplayDriver::LIGHT);
+  }
+  display.drawTextCentered(cx, y, label);
+}
+
+// Battery gauge, top-right corner -- drawn centrally on top of every
+// screen's render() (see UITask::loop()), so every screen gets it "for
+// free" without each one needing its own call. Smaller than the original
+// hand-rolled version (16x8, was 24x10) -- the bigger size looked oversized
+// for how little information it actually conveys.
+static void renderBatteryIndicator(DisplayDriver& display, uint16_t batteryMilliVolts) {
+  // Convert millivolts to percentage
+#ifndef BATT_MIN_MILLIVOLTS
+  #define BATT_MIN_MILLIVOLTS 3000
+#endif
+#ifndef BATT_MAX_MILLIVOLTS
+  #define BATT_MAX_MILLIVOLTS 4200
+#endif
+  const int minMilliVolts = BATT_MIN_MILLIVOLTS;
+  const int maxMilliVolts = BATT_MAX_MILLIVOLTS;
+  int batteryPercentage = ((batteryMilliVolts - minMilliVolts) * 100) / (maxMilliVolts - minMilliVolts);
+  if (batteryPercentage < 0) batteryPercentage = 0; // Clamp to 0%
+  if (batteryPercentage > 100) batteryPercentage = 100; // Clamp to 100%
+
+  // battery icon
+  int iconWidth = 16;
+  int iconHeight = 8;
+  int iconX = display.width() - iconWidth - 4; // Position the icon near the top-right corner
+  int iconY = 1;
+  display.setColor(DisplayDriver::GREEN);
+
+  // battery outline
+  display.drawRect(iconX, iconY, iconWidth, iconHeight);
+
+  // battery "cap"
+  display.fillRect(iconX + iconWidth, iconY + (iconHeight / 4), 2, iconHeight / 2);
+
+  // fill the battery based on the percentage
+  int fillWidth = (batteryPercentage * (iconWidth - 4)) / 100;
+  display.fillRect(iconX + 2, iconY + 2, fillWidth, iconHeight - 4);
+}
+
 class HomeScreen : public UIScreen {
 public:
   enum HomePage {
     FIRST,
-    RADIO,
+    // RADIO used to be a page here -- it's now its own dedicated screen
+    // (RadioScreen, see below), same as Contacts/Channels got their own
+    // screens instead of being HomeScreen pages.
     BLUETOOTH,
     ADVERT,
 #if ENV_INCLUDE_GPS == 1
@@ -493,46 +563,6 @@ private:
   NodePrefs* _node_prefs;
   uint8_t _page;
   bool _shutdown_init;
-
-  void renderBatteryIndicator(DisplayDriver& display, uint16_t batteryMilliVolts) {
-    // Convert millivolts to percentage
-#ifndef BATT_MIN_MILLIVOLTS
-  #define BATT_MIN_MILLIVOLTS 3000
-#endif
-#ifndef BATT_MAX_MILLIVOLTS
-  #define BATT_MAX_MILLIVOLTS 4200
-#endif
-    const int minMilliVolts = BATT_MIN_MILLIVOLTS;
-    const int maxMilliVolts = BATT_MAX_MILLIVOLTS;
-    int batteryPercentage = ((batteryMilliVolts - minMilliVolts) * 100) / (maxMilliVolts - minMilliVolts);
-    if (batteryPercentage < 0) batteryPercentage = 0; // Clamp to 0%
-    if (batteryPercentage > 100) batteryPercentage = 100; // Clamp to 100%
-
-    // battery icon
-    int iconWidth = 24;
-    int iconHeight = 10;
-    int iconX = display.width() - iconWidth - 5; // Position the icon near the top-right corner
-    int iconY = 0;
-    display.setColor(DisplayDriver::GREEN);
-
-    // battery outline
-    display.drawRect(iconX, iconY, iconWidth, iconHeight);
-
-    // battery "cap"
-    display.fillRect(iconX + iconWidth, iconY + (iconHeight / 4), 3, iconHeight / 2);
-
-    // fill the battery based on the percentage
-    int fillWidth = (batteryPercentage * (iconWidth - 4)) / 100;
-    display.fillRect(iconX + 2, iconY + 2, fillWidth, iconHeight - 4);
-
-    // show muted icon if buzzer is muted
-#ifdef PIN_BUZZER
-    if (_task->isBuzzerQuiet()) {
-      display.setColor(DisplayDriver::RED);
-      display.drawXbm(iconX - 9, iconY + 1, muted_icon, 8, 8);
-    }
-#endif
-  }
 
   CayenneLPP sensors_lpp;
   int sensors_nb = 0;
@@ -582,8 +612,8 @@ public:
     display.setCursor(0, 0);
     display.print(filtered_name);
 
-    // battery voltage
-    renderBatteryIndicator(display, _task->getBattMilliVolts());
+    // battery indicator is drawn centrally now, on top of every screen's
+    // render() -- see UITask::loop().
 
     if (_page == HomePage::FIRST) {
       display.setColor(DisplayDriver::YELLOW);
@@ -608,25 +638,6 @@ public:
         sprintf(tmp, "Pin:%d", the_mesh.getBLEPin());
         display.drawTextCentered(display.width() / 2, 43, tmp);
       }
-    } else if (_page == HomePage::RADIO) {
-      display.setColor(DisplayDriver::YELLOW);
-      display.setTextSize(1);
-      // freq / sf
-      display.setCursor(0, 20);
-      sprintf(tmp, "FQ: %06.3f   SF: %d", _node_prefs->freq, _node_prefs->sf);
-      display.print(tmp);
-
-      display.setCursor(0, 31);
-      sprintf(tmp, "BW: %03.2f     CR: %d", _node_prefs->bw, _node_prefs->cr);
-      display.print(tmp);
-
-      // tx power,  noise floor
-      display.setCursor(0, 42);
-      sprintf(tmp, "TX: %ddBm", _node_prefs->tx_power_dbm);
-      display.print(tmp);
-      display.setCursor(0, 53);
-      sprintf(tmp, "Noise floor: %d", radio_driver.getNoiseFloor());
-      display.print(tmp);
     } else if (_page == HomePage::BLUETOOTH) {
       display.setColor(DisplayDriver::GREEN);
       display.drawXbm((display.width() - 32) / 2, 18,
@@ -808,81 +819,768 @@ public:
   }
 };
 
-class DummyScreen : public UIScreen {
-  UITask* _task;
-  const char* _title;
-
+// Read-only landing page for Radio -- current FQ/SF/BW/CR/TX + noise floor,
+// same values/layout the old HomePage::RADIO page showed. OK descends into
+// _menu (a 2-item ListMenuScreen: Quick setup / Advanced, wired up in
+// UITask::begin()); Back returns to the main menu via NavStack, same as
+// Contacts/Channels.
+class RadioScreen : public UIScreen {
 public:
-  DummyScreen(UITask* task) : _task(task), _title("?") { }
-
-  void setTitle(const char* title) { _title = title; }
+  RadioScreen(NavStack* nav, NodePrefs* prefs, UIScreen* menu) : _nav(nav), _prefs(prefs), _menu(menu) {}
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
     display.setColor(DisplayDriver::YELLOW);
     display.setCursor(0, 0);
-    display.print(_title);
-    display.drawRect(0, 11, display.width(), 1);  // horiz line
-
-    display.setColor(DisplayDriver::LIGHT);
-    display.drawTextCentered(display.width() / 2, 28, T(Str::NOT_IMPLEMENTED));
-    display.setColor(DisplayDriver::GREEN);
-    display.drawTextCentered(display.width() / 2, 64 - 11, T(Str::BACK_RETURN));
-    return 5000;
-  }
-
-  bool handleInput(char c) override {
-    if (c == KEY_CANCEL || c == KEY_LEFT || c == KEY_ENTER) {
-      _task->gotoMenuScreen();
-      return true;
-    }
-    return false;
-  }
-};
-
-// Temporary debug aid: shows all 16 Polish glyphs in numbered groups
-// (group N = base-lower, base-upper, diacritic-lower, diacritic-upper) so
-// mismatches between "what should render" and "what actually renders" can
-// be pinned down precisely instead of guessed from a photo. Reachable via
-// the "Time" menu item for now -- remove once the font is confirmed correct.
-class FontTestScreen : public UIScreen {
-  UITask* _task;
-public:
-  explicit FontTestScreen(UITask* task) : _task(task) { }
-
-  int render(DisplayDriver& display) override {
-    display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
-    display.setCursor(0, 0);
-    display.print("UTF8 transcoded");
+    display.print(T(Str::MENU_RADIO));
     display.drawRect(0, 11, display.width(), 1);
 
-    // Same literal UTF-8 source text as the earlier raw test, but this time
-    // routed through translateUTF8ToBlocks() (PolishSSD1306Display's override)
-    // before printing -- confirms the paired-byte UTF-8 decode lands each
-    // letter on its correct 0x80-0x91 codepoint instead of the raw per-byte
-    // collisions seen without transcoding.
+    char tmp[40];
     display.setColor(DisplayDriver::LIGHT);
-    char line[32];
-    display.setCursor(0, 14);
-    display.translateUTF8ToBlocks(line, "aAąĄcCćĆeEęĘlLł", sizeof(line));
-    display.print(line);
-    display.setCursor(0, 26);
-    display.translateUTF8ToBlocks(line, "ŁnNńŃoOóÓsSśŚzZ", sizeof(line));
-    display.print(line);
+    display.setCursor(0, 16);
+    sprintf(tmp, "FQ: %06.3f   SF: %d", _prefs->freq, _prefs->sf);
+    display.print(tmp);
+
+    display.setCursor(0, 27);
+    sprintf(tmp, "BW: %03.2f     CR: %d", _prefs->bw, _prefs->cr);
+    display.print(tmp);
+
     display.setCursor(0, 38);
-    display.translateUTF8ToBlocks(line, "żŻźŹ", sizeof(line));
-    display.print(line);
+    sprintf(tmp, "TX: %ddBm", _prefs->tx_power_dbm);
+    display.print(tmp);
+
+    display.setCursor(0, 49);
+    sprintf(tmp, "Noise floor: %d", radio_driver.getNoiseFloor());
+    display.print(tmp);
+
+    // Inverted compact hint bar -- same convention as HierarchicalTextEditorScreen.
+    display.setColor(DisplayDriver::LIGHT);
+    display.fillRect(0, 56, display.width(), display.height() - 56);
+    display.setColor(DisplayDriver::DARK);
+    display.setCompactFont(true);
+    display.setCursor(0, 63);
+    display.print("OK=configure  Back=menu");
+    display.setCompactFont(false);
+
+    return 2000;
+  }
+
+  bool handleInput(char c) override {
+    if (c == KEY_ENTER) { _nav->push(_menu); return true; }
+    if (c == KEY_CANCEL) return _nav->pop();
+    return false;
+  }
+
+private:
+  NavStack* _nav;
+  NodePrefs* _prefs;
+  UIScreen* _menu;
+};
+
+// Applies one of RadioPresets.h's fixed presets after an explicit Apply/
+// Cancel confirm -- nothing highlighted until a direction is pressed
+// (mirrors TextInputState's FINISH_CONFIRM), so OK can't apply anything
+// before a deliberate pick. stage() is called by UITask::gotoRadioConfirmPreset()
+// right before this screen is pushed.
+class RadioApplyConfirmScreen : public UIScreen {
+public:
+  RadioApplyConfirmScreen(NavStack* nav, UITask* task, NodePrefs* prefs) : _nav(nav), _task(task), _prefs(prefs) {}
+
+  void stage(const char* name, float freq, float bw, uint8_t sf, uint8_t cr) {
+    _name = name; _freq = freq; _bw = bw; _sf = sf; _cr = cr;
+    _choice_set = false;
+  }
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print(T(Str::RADIO_APPLY_PRESET));
+    display.drawRect(0, 11, display.width(), 1);
+
+    display.setColor(DisplayDriver::LIGHT);
+    display.setCursor(0, 14);
+    display.print(_name);
+
+    char tmp[32];
+    display.setCursor(0, 26);
+    snprintf(tmp, sizeof(tmp), "FQ:%.3f  SF:%d", _freq, _sf);
+    display.print(tmp);
+    display.setCursor(0, 37);
+    snprintf(tmp, sizeof(tmp), "BW:%.2f  CR:%d", _bw, _cr);
+    display.print(tmp);
+
+    // Apply/Cancel side by side on one row, Left=Apply / Right=Cancel
+    // (was two stacked rows navigated Up/Down).
+    drawChoice(display, display.width() / 4, 51, T(Str::RADIO_APPLY), _choice_set && _choice_apply);
+    drawChoice(display, (display.width() * 3) / 4, 51, T(Str::ACTION_CANCEL), _choice_set && !_choice_apply);
+
+    return 200;
+  }
+
+  bool handleInput(char c) override {
+    if (c == KEY_LEFT)  { _choice_set = true; _choice_apply = true;  return true; }
+    if (c == KEY_RIGHT) { _choice_set = true; _choice_apply = false; return true; }
+    if (c == KEY_ENTER) {
+      if (!_choice_set) return true;   // nothing picked yet -- no-op, same guard as FINISH_CONFIRM
+      if (_choice_apply) {
+        _prefs->freq = _freq;
+        _prefs->bw = _bw;
+        _prefs->sf = _sf;
+        _prefs->cr = _cr;
+        radio_driver.setParams(_freq, _bw, _sf, _cr);
+        the_mesh.savePrefs();
+        _task->showAlert(T(Str::RADIO_APPLIED), 1000);
+      }
+      return _nav->pop();
+    }
+    if (c == KEY_CANCEL) return _nav->pop();   // Back always cancels without applying
+    return false;
+  }
+
+private:
+  NavStack* _nav;
+  UITask* _task;
+  NodePrefs* _prefs;
+  const char* _name = "";
+  float _freq = 0, _bw = 0;
+  uint8_t _sf = 0, _cr = 0;
+  bool _choice_set = false, _choice_apply = false;
+};
+
+// Standard SX126x LoRa bandwidths (kHz) -- BW is edited by cycling through
+// this fixed set, not free numeric entry, since the radio only actually
+// supports these discrete values (unlike FQ/SF/CR/TX, which are simple
+// bounded integers/steps). Kept as (value, label) pairs rather than
+// formatting the float at render time, so cosmetic rounding (e.g. 31.25
+// under "%.1f") can't turn a real value into a misleading label.
+struct RadioBwOption { float khz; const char* label; };
+static const RadioBwOption RADIO_BW_OPTIONS[] = {
+  { 7.8f,   "7.8"   }, { 10.4f,  "10.4" }, { 15.6f,  "15.6" }, { 20.8f, "20.8" },
+  { 31.25f, "31.25" }, { 41.7f,  "41.7" }, { 62.5f,  "62.5" },
+  { 125.0f, "125"   }, { 250.0f, "250"  }, { 500.0f, "500"  },
+};
+static const int RADIO_BW_OPTIONS_COUNT = sizeof(RADIO_BW_OPTIONS) / sizeof(RADIO_BW_OPTIONS[0]);
+
+static int radioClosestBwIndex(float khz) {
+  int best = 0;
+  float bestDiff = 1e9f;
+  for (int i = 0; i < RADIO_BW_OPTIONS_COUNT; i++) {
+    float diff = fabsf(RADIO_BW_OPTIONS[i].khz - khz);
+    if (diff < bestDiff) { bestDiff = diff; best = i; }
+  }
+  return best;
+}
+
+// Manual per-field radio setup: FQ / SF / BW / CR / TX / HASH (path hash
+// size), each its own row in a scrolling list (mirrors ContactListScreen's
+// VISIBLE_ROWS/scrollToSel() convention). OK on a row stages its current
+// value into _pending_f/_pending_i and enters "editing" mode for just that
+// row; Up/Down then adjusts the staged value (clamped, never wraps -- these
+// are bounded numeric ranges, not a cyclic menu); OK applies it to
+// radio_driver/NodePrefs and leaves editing mode; Back while editing
+// discards the staged value instead (the live radio is untouched either
+// way until an edit is actually confirmed); Back while not editing exits
+// to the Radio menu via NavStack.
+class RadioAdvancedScreen : public UIScreen {
+public:
+  // 3, not 4 -- at ROW_H=12 starting from y=14, a 4th row would span
+  // y=50-62, overlapping the inverted hint bar at y=56-64.
+  static const int VISIBLE_ROWS = 3;
+  static const int ROW_H = 12;
+  static const int FIELD_COUNT = 6;
+  enum Field { F_FQ, F_SF, F_BW, F_CR, F_TX, F_PATH };
+
+  RadioAdvancedScreen(NavStack* nav, NodePrefs* prefs) : _nav(nav), _prefs(prefs) {}
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print(T(Str::RADIO_ADVANCED));
+    display.drawRect(0, 11, display.width(), 1);
+
+    scrollToSel();
+    for (int vi = 0; vi < VISIBLE_ROWS; vi++) {
+      int idx = _top + vi;
+      if (idx >= FIELD_COUNT) break;
+      int y = 14 + vi * ROW_H;
+
+      if (idx == _sel) {
+        display.setColor(DisplayDriver::LIGHT);
+        display.fillRect(0, y, display.width(), ROW_H);
+        display.setColor(DisplayDriver::DARK);
+      } else {
+        display.setColor(DisplayDriver::LIGHT);
+      }
+      display.setCursor(6, y + 2);
+      display.print(fieldLabel((Field)idx));
+
+      char valbuf[20];
+      formatValue((Field)idx, valbuf, sizeof(valbuf));
+      if (idx == _sel && _editing) {
+        char bracketed[24];
+        snprintf(bracketed, sizeof(bracketed), "[%s]", valbuf);
+        display.drawTextRightAlign(display.width() - 4, y + 2, bracketed);
+      } else {
+        display.drawTextRightAlign(display.width() - 4, y + 2, valbuf);
+      }
+    }
+
+    display.setColor(DisplayDriver::GREEN);
+    if (_top > 0) {
+      display.setCursor(display.width() - 8, 14);
+      display.print("^");
+    }
+    if (_top + VISIBLE_ROWS < FIELD_COUNT) {
+      display.setCursor(display.width() - 8, 14 + (VISIBLE_ROWS - 1) * ROW_H + 2);
+      display.print("v");
+    }
+
+    display.setColor(DisplayDriver::LIGHT);
+    display.fillRect(0, 56, display.width(), display.height() - 56);
+    display.setColor(DisplayDriver::DARK);
+    display.setCompactFont(true);
+    display.setCursor(0, 63);
+    display.print(_editing ? "U/D=adjust  OK=apply  Back=cancel" : "OK=edit  Back=exit");
+    display.setCompactFont(false);
+
+    return 150;
+  }
+
+  bool handleInput(char c) override {
+    if (_editing) {
+      if (c == KEY_UP)   { adjust((Field)_sel, +1); return true; }
+      if (c == KEY_DOWN) { adjust((Field)_sel, -1); return true; }
+      if (c == KEY_ENTER) { apply((Field)_sel); _editing = false; return true; }
+      if (c == KEY_CANCEL) { _editing = false; return true; }   // discard -- radio untouched
+      return false;
+    }
+    if (c == KEY_UP)   { _sel = (_sel + FIELD_COUNT - 1) % FIELD_COUNT; return true; }
+    if (c == KEY_DOWN) { _sel = (_sel + 1) % FIELD_COUNT; return true; }
+    if (c == KEY_ENTER) { beginEdit((Field)_sel); _editing = true; return true; }
+    if (c == KEY_CANCEL) return _nav->pop();
+    return false;
+  }
+
+private:
+  void scrollToSel() {
+    if (_sel < _top) _top = _sel;
+    if (_sel >= _top + VISIBLE_ROWS) _top = _sel - (VISIBLE_ROWS - 1);
+  }
+
+  static const char* fieldLabel(Field f) {
+    switch (f) {
+      case F_FQ:   return "FQ";
+      case F_SF:   return "SF";
+      case F_BW:   return "BW";
+      case F_CR:   return "CR";
+      case F_TX:   return "TX";
+      case F_PATH: return "HASH";
+    }
+    return "?";
+  }
+
+  void formatValue(Field f, char* out, size_t outsz) {
+    bool editingThis = _editing && _sel == (int)f;
+    switch (f) {
+      case F_FQ:   snprintf(out, outsz, "%.3f", editingThis ? _pending_f : _prefs->freq); break;
+      case F_SF:   snprintf(out, outsz, "%d", editingThis ? _pending_i : _prefs->sf); break;
+      case F_BW:   snprintf(out, outsz, "%s", RADIO_BW_OPTIONS[editingThis ? _pending_i : radioClosestBwIndex(_prefs->bw)].label); break;
+      case F_CR:   snprintf(out, outsz, "%d", editingThis ? _pending_i : _prefs->cr); break;
+      case F_TX:   snprintf(out, outsz, "%ddBm", editingThis ? _pending_i : _prefs->tx_power_dbm); break;
+      case F_PATH: snprintf(out, outsz, "%dB", (editingThis ? _pending_i : _prefs->path_hash_mode) + 1); break;
+    }
+  }
+
+  void beginEdit(Field f) {
+    switch (f) {
+      case F_FQ:   _pending_f = _prefs->freq; break;
+      case F_SF:   _pending_i = _prefs->sf; break;
+      case F_BW:   _pending_i = radioClosestBwIndex(_prefs->bw); break;
+      case F_CR:   _pending_i = _prefs->cr; break;
+      case F_TX:   _pending_i = _prefs->tx_power_dbm; break;
+      case F_PATH: _pending_i = _prefs->path_hash_mode; break;
+    }
+  }
+
+  void adjust(Field f, int dir) {
+    switch (f) {
+      case F_FQ:
+        _pending_f += dir * 0.025f;
+        if (_pending_f < 150.0f) _pending_f = 150.0f;
+        if (_pending_f > 2500.0f) _pending_f = 2500.0f;
+        break;
+      case F_SF:
+        _pending_i += dir;
+        if (_pending_i < 5) _pending_i = 5;
+        if (_pending_i > 12) _pending_i = 12;
+        break;
+      case F_BW:
+        _pending_i += dir;
+        if (_pending_i < 0) _pending_i = 0;
+        if (_pending_i >= RADIO_BW_OPTIONS_COUNT) _pending_i = RADIO_BW_OPTIONS_COUNT - 1;
+        break;
+      case F_CR:
+        _pending_i += dir;
+        if (_pending_i < 5) _pending_i = 5;
+        if (_pending_i > 8) _pending_i = 8;
+        break;
+      case F_TX:
+        _pending_i += dir;
+        if (_pending_i < -9) _pending_i = -9;
+        if (_pending_i > MAX_LORA_TX_POWER) _pending_i = MAX_LORA_TX_POWER;
+        break;
+      case F_PATH:
+        _pending_i += dir;
+        if (_pending_i < 0) _pending_i = 0;
+        if (_pending_i > 2) _pending_i = 2;
+        break;
+    }
+  }
+
+  void apply(Field f) {
+    switch (f) {
+      case F_FQ:
+        _prefs->freq = _pending_f;
+        radio_driver.setParams(_prefs->freq, _prefs->bw, _prefs->sf, _prefs->cr);
+        break;
+      case F_SF:
+        _prefs->sf = (uint8_t)_pending_i;
+        radio_driver.setParams(_prefs->freq, _prefs->bw, _prefs->sf, _prefs->cr);
+        break;
+      case F_BW:
+        _prefs->bw = RADIO_BW_OPTIONS[_pending_i].khz;
+        radio_driver.setParams(_prefs->freq, _prefs->bw, _prefs->sf, _prefs->cr);
+        break;
+      case F_CR:
+        _prefs->cr = (uint8_t)_pending_i;
+        radio_driver.setParams(_prefs->freq, _prefs->bw, _prefs->sf, _prefs->cr);
+        break;
+      case F_TX:
+        _prefs->tx_power_dbm = (int8_t)_pending_i;
+        radio_driver.setTxPower(_prefs->tx_power_dbm);
+        break;
+      case F_PATH:
+        _prefs->path_hash_mode = (uint8_t)_pending_i;   // packet/routing encoding only -- no radio_driver call
+        break;
+    }
+    the_mesh.savePrefs();
+  }
+
+  NavStack* _nav;
+  NodePrefs* _prefs;
+  int _sel = 0, _top = 0;
+  bool _editing = false;
+  float _pending_f = 0;
+  int _pending_i = 0;
+};
+
+// Lets you view and manually set the device's real-time clock. reload()
+// re-stages Year/Month/Day/Hour/Min/Sec from the live RTC every time the
+// screen is entered (see UITask::gotoTimeScreen()), so edits always start
+// from "now", not a stale previous visit.
+//
+// The 6 fields are staged locally (_year.._sec) the whole time you're on
+// this screen -- OK on a row just moves the local value, it never touches
+// rtc_clock. That's deliberate: unlike Radio's Advanced fields (each one
+// independently meaningful to the live radio on its own), a clock reading
+// only means something as all 6 fields together, so there's nothing
+// sensible to "apply" until every field is as you want it. A double-click
+// of OK (only offered while not mid-edit -- see wantsOkDoubleClick())
+// opens an inline Apply/Cancel confirm, Left/Right same as
+// RadioApplyConfirmScreen, which is the one moment the real RTC actually
+// gets written (rtc_clock.setCurrentTime()).
+//
+// Unlike Radio, this screen bypasses NavStack (same as the older Bluetooth/
+// Advert/GPS pages) -- there's no submenu tree under it, just one screen.
+class TimeScreen : public UIScreen {
+public:
+  static const int FIELD_COUNT = 6;
+  // 3, not 4 -- see RadioAdvancedScreen's identical comment: a 4th row at
+  // ROW_H=12 from y=14 would overlap the inverted hint bar at y=56.
+  static const int VISIBLE_ROWS = 3;
+  static const int ROW_H = 12;
+  enum Field { F_YEAR, F_MONTH, F_DAY, F_HOUR, F_MIN, F_SEC };
+
+  TimeScreen(UITask* task, mesh::RTCClock* rtc) : _task(task), _rtc(rtc) {}
+
+  void reload() {
+    DateTime now(_rtc->getCurrentTime());
+    _year = now.year(); _month = now.month(); _day = now.day();
+    _hour = now.hour(); _min = now.minute(); _sec = now.second();
+    _sel = 0; _top = 0;
+    _editing = false;
+    _confirming = false;
+  }
+
+  bool wantsOkDoubleClick() const override { return !_editing && !_confirming; }
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print(T(Str::MENU_TIME));
+    display.drawRect(0, 11, display.width(), 1);
+
+    if (_confirming) {
+      char tmp[24];
+      display.setColor(DisplayDriver::LIGHT);
+      display.setCursor(0, 16);
+      snprintf(tmp, sizeof(tmp), "%04d-%02d-%02d", _year, _month, _day);
+      display.print(tmp);
+      display.setCursor(0, 27);
+      snprintf(tmp, sizeof(tmp), "%02d:%02d:%02d", _hour, _min, _sec);
+      display.print(tmp);
+
+      drawChoice(display, display.width() / 4, 45, T(Str::RADIO_APPLY), _confirm_choice_set && _confirm_apply);
+      drawChoice(display, (display.width() * 3) / 4, 45, T(Str::ACTION_CANCEL), _confirm_choice_set && !_confirm_apply);
+
+      display.setColor(DisplayDriver::LIGHT);
+      display.fillRect(0, 56, display.width(), display.height() - 56);
+      display.setColor(DisplayDriver::DARK);
+      display.setCompactFont(true);
+      display.setCursor(0, 63);
+      display.print("L/R pick  OK=confirm  Back=cancel");
+      display.setCompactFont(false);
+      return 200;
+    }
+
+    scrollToSel();
+    for (int vi = 0; vi < VISIBLE_ROWS; vi++) {
+      int idx = _top + vi;
+      if (idx >= FIELD_COUNT) break;
+      int y = 14 + vi * ROW_H;
+
+      if (idx == _sel) {
+        display.setColor(DisplayDriver::LIGHT);
+        display.fillRect(0, y, display.width(), ROW_H);
+        display.setColor(DisplayDriver::DARK);
+      } else {
+        display.setColor(DisplayDriver::LIGHT);
+      }
+      display.setCursor(6, y + 2);
+      display.print(fieldLabel((Field)idx));
+
+      char valbuf[8];
+      formatValue((Field)idx, valbuf, sizeof(valbuf));
+      if (idx == _sel && _editing) {
+        char bracketed[12];
+        snprintf(bracketed, sizeof(bracketed), "[%s]", valbuf);
+        display.drawTextRightAlign(display.width() - 4, y + 2, bracketed);
+      } else {
+        display.drawTextRightAlign(display.width() - 4, y + 2, valbuf);
+      }
+    }
+
+    display.setColor(DisplayDriver::GREEN);
+    if (_top > 0) {
+      display.setCursor(display.width() - 8, 14);
+      display.print("^");
+    }
+    if (_top + VISIBLE_ROWS < FIELD_COUNT) {
+      display.setCursor(display.width() - 8, 14 + (VISIBLE_ROWS - 1) * ROW_H + 2);
+      display.print("v");
+    }
+
+    display.setColor(DisplayDriver::LIGHT);
+    display.fillRect(0, 56, display.width(), display.height() - 56);
+    display.setColor(DisplayDriver::DARK);
+    display.setCompactFont(true);
+    display.setCursor(0, 63);
+    display.print(_editing ? "U/D=adjust  OK/Back=done" : "OK=edit  2xOK=save  Back=exit");
+    display.setCompactFont(false);
+
+    return 200;
+  }
+
+  bool handleInput(char c) override {
+    if (_confirming) {
+      if (c == KEY_LEFT)  { _confirm_choice_set = true; _confirm_apply = true;  return true; }
+      if (c == KEY_RIGHT) { _confirm_choice_set = true; _confirm_apply = false; return true; }
+      if (c == KEY_ENTER) {
+        if (!_confirm_choice_set) return true;   // nothing picked yet -- no-op
+        if (_confirm_apply) {
+          DateTime dt(_year, _month, _day, _hour, _min, _sec);
+          _rtc->setCurrentTime(dt.unixtime());
+        }
+        _confirming = false;
+        return true;
+      }
+      if (c == KEY_CANCEL) { _confirming = false; return true; }   // close confirm, resume editing list
+      return false;
+    }
+
+    if (_editing) {
+      if (c == KEY_UP)   { adjust((Field)_sel, +1); return true; }
+      if (c == KEY_DOWN) { adjust((Field)_sel, -1); return true; }
+      // Nothing to "cancel" here -- adjust() only ever touches the local
+      // staged fields, never rtc_clock, so OK and Back both just stop
+      // editing this one field.
+      if (c == KEY_ENTER || c == KEY_CANCEL) { _editing = false; return true; }
+      return false;
+    }
+
+    if (c == KEY_UP)   { _sel = (_sel + FIELD_COUNT - 1) % FIELD_COUNT; return true; }
+    if (c == KEY_DOWN) { _sel = (_sel + 1) % FIELD_COUNT; return true; }
+    if (c == KEY_ENTER) { _editing = true; return true; }
+    if (c == KEY_ENTER_DOUBLE) { _confirming = true; _confirm_choice_set = false; return true; }
+    if (c == KEY_CANCEL) { _task->gotoMenuScreen(); return true; }
+    return false;
+  }
+
+private:
+  void scrollToSel() {
+    if (_sel < _top) _top = _sel;
+    if (_sel >= _top + VISIBLE_ROWS) _top = _sel - (VISIBLE_ROWS - 1);
+  }
+
+  static const char* fieldLabel(Field f) {
+    switch (f) {
+      case F_YEAR:  return "Year";
+      case F_MONTH: return "Month";
+      case F_DAY:   return "Day";
+      case F_HOUR:  return "Hour";
+      case F_MIN:   return "Min";
+      case F_SEC:   return "Sec";
+    }
+    return "?";
+  }
+
+  void formatValue(Field f, char* out, size_t outsz) {
+    switch (f) {
+      case F_YEAR:  snprintf(out, outsz, "%d", _year); break;
+      case F_MONTH: snprintf(out, outsz, "%02d", _month); break;
+      case F_DAY:   snprintf(out, outsz, "%02d", _day); break;
+      case F_HOUR:  snprintf(out, outsz, "%02d", _hour); break;
+      case F_MIN:   snprintf(out, outsz, "%02d", _min); break;
+      case F_SEC:   snprintf(out, outsz, "%02d", _sec); break;
+    }
+  }
+
+  // Year clamps (no sane wraparound target); Month/Day/Hour/Min/Sec wrap,
+  // which feels more natural for a clock than clamping at the ends. Day
+  // wraps 1-31 regardless of month/year -- no calendar-aware validation
+  // (e.g. Feb 31), kept simple on purpose for a small embedded UI.
+  void adjust(Field f, int dir) {
+    switch (f) {
+      case F_YEAR:
+        _year += dir;
+        if (_year < 2000) _year = 2000;
+        if (_year > 2099) _year = 2099;
+        break;
+      case F_MONTH:
+        _month += dir;
+        if (_month < 1) _month = 12;
+        if (_month > 12) _month = 1;
+        break;
+      case F_DAY:
+        _day += dir;
+        if (_day < 1) _day = 31;
+        if (_day > 31) _day = 1;
+        break;
+      case F_HOUR:
+        _hour += dir;
+        if (_hour < 0) _hour = 23;
+        if (_hour > 23) _hour = 0;
+        break;
+      case F_MIN:
+        _min += dir;
+        if (_min < 0) _min = 59;
+        if (_min > 59) _min = 0;
+        break;
+      case F_SEC:
+        _sec += dir;
+        if (_sec < 0) _sec = 59;
+        if (_sec > 59) _sec = 0;
+        break;
+    }
+  }
+
+  UITask* _task;
+  mesh::RTCClock* _rtc;
+  int _year = 2026, _month = 1, _day = 1, _hour = 0, _min = 0, _sec = 0;
+  int _sel = 0, _top = 0;
+  bool _editing = false;
+  bool _confirming = false;
+  bool _confirm_choice_set = false, _confirm_apply = false;
+};
+
+// Read-only: firmware version/build date, flash storage used/total, contact
+// and joined-channel counts. Pushed from ToolsScreen via NavStack; Back pops
+// back to it.
+class DeviceInfoScreen : public UIScreen {
+public:
+  explicit DeviceInfoScreen(NavStack* nav) : _nav(nav) {}
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print("Device info");
+    display.drawRect(0, 11, display.width(), 1);
+
+    char tmp[32];
+    display.setColor(DisplayDriver::LIGHT);
+    display.setCursor(0, 14);
+    snprintf(tmp, sizeof(tmp), "%s  %s", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+    display.print(tmp);
+
+    display.setCursor(0, 26);
+    snprintf(tmp, sizeof(tmp), "Storage: %u/%u KB", (unsigned)the_mesh.getStorageUsedKb(), (unsigned)the_mesh.getStorageTotalKb());
+    display.print(tmp);
+
+    int joined_channels = 0;
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails ch;
+      if (the_mesh.getChannel(idx, ch) && ch.name[0] != 0) joined_channels++;
+    }
+    display.setCursor(0, 38);
+    snprintf(tmp, sizeof(tmp), "Contacts: %d  Channels: %d", the_mesh.getNumContacts(), joined_channels);
+    display.print(tmp);
+
     return 5000;
   }
 
   bool handleInput(char c) override {
-    if (c == KEY_CANCEL || c == KEY_LEFT || c == KEY_ENTER) {
-      _task->gotoMenuScreen();
-      return true;
-    }
+    if (c == KEY_CANCEL) return _nav->pop();
     return false;
   }
+
+private:
+  NavStack* _nav;
+};
+
+// Tools menu: two immediate on/off toggles, a one-shot test-message action,
+// and Device info (the only row with any real depth under it, so this
+// screen -- unlike the plain onEnter-based Bluetooth/Adverts/... items
+// below -- is wired via NavStack, same reasoning as Radio).
+class ToolsScreen : public UIScreen {
+public:
+  static const int VISIBLE_ROWS = 3;   // see RadioAdvancedScreen's identical comment (hint-bar overlap at 4)
+  static const int ROW_H = 12;
+  static const int ROW_COUNT = 4;
+  enum Row { R_CLIENT_REPEAT, R_RX_GAIN, R_SEND_TEST, R_DEVICE_INFO };
+
+  ToolsScreen(NavStack* nav, UITask* task, NodePrefs* prefs, UIScreen* device_info)
+    : _nav(nav), _task(task), _prefs(prefs), _device_info(device_info) {}
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+    display.setColor(DisplayDriver::YELLOW);
+    display.setCursor(0, 0);
+    display.print(T(Str::MENU_TOOLS));
+    display.drawRect(0, 11, display.width(), 1);
+
+    for (int vi = 0; vi < VISIBLE_ROWS; vi++) {
+      int idx = _top + vi;
+      if (idx >= ROW_COUNT) break;
+      int y = 14 + vi * ROW_H;
+
+      if (idx == _sel) {
+        display.setColor(DisplayDriver::LIGHT);
+        display.fillRect(0, y, display.width(), ROW_H);
+        display.setColor(DisplayDriver::DARK);
+      } else {
+        display.setColor(DisplayDriver::LIGHT);
+      }
+      display.setCursor(6, y + 2);
+      display.print(rowLabel((Row)idx));
+
+      const char* value = rowValue((Row)idx);
+      if (value) display.drawTextRightAlign(display.width() - 4, y + 2, value);
+    }
+
+    display.setColor(DisplayDriver::GREEN);
+    if (_top > 0) {
+      display.setCursor(display.width() - 8, 14);
+      display.print("^");
+    }
+    if (_top + VISIBLE_ROWS < ROW_COUNT) {
+      display.setCursor(display.width() - 8, 14 + (VISIBLE_ROWS - 1) * ROW_H + 2);
+      display.print("v");
+    }
+
+    return 2000;
+  }
+
+  bool handleInput(char c) override {
+    if (c == KEY_UP) {
+      _sel = (_sel + ROW_COUNT - 1) % ROW_COUNT;
+      if (_sel < _top) _top = _sel;
+      return true;
+    }
+    if (c == KEY_DOWN) {
+      _sel = (_sel + 1) % ROW_COUNT;
+      if (_sel >= _top + VISIBLE_ROWS) _top = _sel - (VISIBLE_ROWS - 1);
+      return true;
+    }
+    if (c == KEY_ENTER) {
+      switch ((Row)_sel) {
+        case R_CLIENT_REPEAT:
+          _prefs->client_repeat = _prefs->client_repeat ? 0 : 1;
+          the_mesh.savePrefs();
+          break;
+        case R_RX_GAIN:
+          _prefs->rx_boosted_gain = _prefs->rx_boosted_gain ? 0 : 1;
+          radio_driver.setRxBoostedGainMode(_prefs->rx_boosted_gain);   // takes effect immediately, same as CommonCLI's "set rxboost"
+          the_mesh.savePrefs();
+          break;
+        case R_SEND_TEST:
+          sendTestMessage();
+          break;
+        case R_DEVICE_INFO:
+          _nav->push(_device_info);
+          break;
+      }
+      return true;
+    }
+    if (c == KEY_CANCEL) return _nav->pop();
+    return false;
+  }
+
+private:
+  static const char* rowLabel(Row r) {
+    switch (r) {
+      case R_CLIENT_REPEAT: return "Client repeat";
+      case R_RX_GAIN:       return "RX gain";
+      case R_SEND_TEST:     return "Send test";
+      case R_DEVICE_INFO:   return "Device info";
+    }
+    return "?";
+  }
+
+  const char* rowValue(Row r) {
+    switch (r) {
+      case R_CLIENT_REPEAT: return _prefs->client_repeat ? "ON" : "OFF";
+      case R_RX_GAIN:       return _prefs->rx_boosted_gain ? "Boost" : "Normal";
+      default:              return nullptr;   // action rows -- no value column
+    }
+  }
+
+  // Finds the channel named "#bot" (if joined) and sends it the literal
+  // word "test" -- a quick way to confirm the mesh path to a bot/test
+  // channel is actually working without going through the full compose flow.
+  void sendTestMessage() {
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails ch;
+      if (the_mesh.getChannel(idx, ch) && strcmp(ch.name, "#bot") == 0) {
+        if (the_mesh.sendChannelMessage(idx, "test")) {
+          _task->showAlert(T(Str::MESSAGE_SENT), 1000);
+        } else {
+          _task->showAlert(T(Str::SEND_FAILED), 1200);
+        }
+        return;
+      }
+    }
+    _task->showAlert("No #bot channel", 1200);
+  }
+
+  NavStack* _nav;
+  UITask* _task;
+  NodePrefs* _prefs;
+  UIScreen* _device_info;
+  int _sel = 0, _top = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -892,22 +1590,35 @@ public:
 // main menu), it doesn't jump straight back to the main menu like the old
 // flat MenuScreen did.
 //
-// A handful of root items (Messages, Adverts, Radio, ...) don't push a fixed
-// screen -- they configure the shared HomeScreen/DummyScreen singleton first
-// (setPage()/setTitle()) via UITask's existing gotoHomePage()/gotoDummyScreen(),
+// A handful of root items (Adverts, Bluetooth, Time, System, Shutdown) don't
+// push a fixed screen -- they configure the shared HomeScreen singleton
+// first (setPage()) via UITask's existing gotoHomePage()/gotoTimeScreen(),
 // exactly as before. Those go through MenuItem::onEnter rather than ::target,
-// and deliberately bypass NavStack (same as HomeScreen/DummyScreen's own
-// CANCEL handling, which still calls _task->gotoMenuScreen() directly) --
-// there is no submenu tree under them yet, so there's nothing to desync.
+// and deliberately bypass NavStack (same as HomeScreen's own CANCEL
+// handling, which still calls _task->gotoMenuScreen() directly) -- there is
+// no submenu tree under them yet, so there's nothing to desync.
+// Radio and Tools are NOT in this group -- they have real submenu trees now
+// (Radio: Quick setup / Advanced / apply-confirm; Tools: Device info), so
+// both are wired via ::target into NavStack instead, same as Contacts/
+// Channels below.
 // ---------------------------------------------------------------------------
 static void act_adverts(void* ctx)   { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::ADVERT); }
-static void act_radio(void* ctx)     { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::RADIO); }
 static void act_bluetooth(void* ctx) { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::BLUETOOTH); }
-static void act_time(void* ctx)      { ((UITask*)ctx)->gotoFontTest(); }  // TEMPORARY: was gotoDummyScreen("Time")
+static void act_time(void* ctx)      { ((UITask*)ctx)->gotoTimeScreen(); }
 static void act_system(void* ctx)    { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::FIRST); }
-static void act_tools(void* ctx)     { ((UITask*)ctx)->gotoDummyScreen("Tools"); }
 static void act_shutdown(void* ctx)  { ((UITask*)ctx)->gotoHomePage(HomeScreen::HomePage::SHUTDOWN); }
 static void act_rename_node(void* ctx) { ((UITask*)ctx)->gotoRenameNode(); }
+
+// One trampoline per RadioPresets.h entry (index hardcoded), matching this
+// file's existing one-off-trampoline-per-action idiom rather than trying
+// to thread a preset index through MenuItem's single void* ctx slot
+// alongside the UITask* every other action already uses there.
+static void act_radio_preset_0(void* ctx) { ((UITask*)ctx)->gotoRadioConfirmPreset(0); }
+static void act_radio_preset_1(void* ctx) { ((UITask*)ctx)->gotoRadioConfirmPreset(1); }
+static void act_radio_preset_2(void* ctx) { ((UITask*)ctx)->gotoRadioConfirmPreset(2); }
+static void act_radio_preset_3(void* ctx) { ((UITask*)ctx)->gotoRadioConfirmPreset(3); }
+static void act_radio_preset_4(void* ctx) { ((UITask*)ctx)->gotoRadioConfirmPreset(4); }
+static void act_radio_preset_5(void* ctx) { ((UITask*)ctx)->gotoRadioConfirmPreset(5); }
 
 // Read-only "dashboard" for one contact: name (title) + a few detail lines.
 // Built out of FormScreen/LabelWidget rather than a bespoke render() -- the
@@ -1073,6 +1784,34 @@ static int renderScrolledText(DisplayDriver& display, const char* text, int x, i
   return line_no;
 }
 
+// Computes the same truncated/ellipsized string DisplayDriver::
+// drawTextEllipsized() would draw, but returns it (into `out`) instead of
+// drawing it immediately -- duplicates that method's algorithm rather than
+// calling it, because the caller needs to measure the *result* first (e.g.
+// to size an inverted background badge tightly around the sender name on
+// ContactMessagesScreen/ChannelMessagesScreen's timestamp+sender row) and
+// drawTextEllipsized() doesn't expose what it actually printed.
+static void ellipsizeText(DisplayDriver& display, const char* str, int max_width, char* out, size_t out_size) {
+  size_t len = strlen(str);
+  if (len >= out_size) len = out_size - 1;
+  memcpy(out, str, len);
+  out[len] = 0;
+
+  if (display.getTextWidth(out) <= max_width) return;
+
+  const char* ellipsis;
+  int i_width = display.getTextWidth("i");
+  int l_width = display.getTextWidth("l");
+  ellipsis = (i_width != l_width) ? "... " : "...";
+
+  int ellipsis_width = display.getTextWidth(ellipsis);
+  int str_len = (int)strlen(out);
+  while (str_len > 0 && display.getTextWidth(out) > max_width - ellipsis_width) {
+    out[--str_len] = 0;
+  }
+  strcat(out, ellipsis);
+}
+
 // Shows the messages durably logged for one contact (MyMesh::
 // getVisibleMessagePage(), backed by DataStore's flash-persisted
 // message-history store -- see plans/channels-and-message-history.md
@@ -1083,7 +1822,7 @@ static int renderScrolledText(DisplayDriver& display, const char* text, int x, i
 // is pushed (mirrors ChannelMessagesScreen::setChannel()'s convention).
 class ContactMessagesScreen : public UIScreen {
 public:
-  ContactMessagesScreen(NavStack* nav, UITask* task) : _nav(nav), _task(task) { memset(&_key, 0, sizeof(_key)); }
+  ContactMessagesScreen(NavStack* nav, UITask* task, mesh::RTCClock* rtc) : _nav(nav), _task(task), _rtc(rtc) { memset(&_key, 0, sizeof(_key)); }
 
   // Line height of the body text, and how many lines fit between the
   // timestamp row (y=14) and the bottom of the screen -- shared by
@@ -1092,6 +1831,12 @@ public:
   static const int LINE_H = 8;
   static const int TEXT_TOP = 25;
   static const int VISIBLE_LINES = 4;   // (64-25)/8, floor
+  // Defensive right-edge margin for the ellipsized sender name on the
+  // timestamp+sender row -- without it, the ellipsis max-width runs flush
+  // to the physical right edge (pixel column display.width()-1) with zero
+  // margin. Mirrors the existing `display.width() - 10` margin used a few
+  // lines below for the message body's scroll-indicator gutter.
+  static const int RIGHT_EDGE_MARGIN = 2;
 
   void setContact(const ContactInfo& contact, const MsgLogKey& key) {
     _contact = contact;
@@ -1103,6 +1848,10 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
+    // Title row: normal font (Alex reverted the compact-font title change --
+    // only the timestamp+sender row below, the message's own first line,
+    // gets the compact font; the title/contact-name row above it stays as
+    // it always was, see plans/message-header-redesign.md Decisions).
     display.setColor(DisplayDriver::YELLOW);
     display.setCursor(0, 0);
     display.print(_title);
@@ -1119,21 +1868,56 @@ public:
     char tmp[16];
     snprintf(tmp, sizeof(tmp), "%d/%d", _pos + 1, total);
     display.setColor(DisplayDriver::GREEN);
-    display.setCursor(display.width() - display.getTextWidth(tmp) - 2, 0);
+    display.setCursor(display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(tmp), 0);
     display.print(tmp);
 
     // Absolute time, not elapsed-since math -- msg.timestamp is this
     // device's own receive/send-time, so just format it directly rather
     // than subtracting against "now". A text marker (not color -- see
     // ChannelMessagesScreen's comment) distinguishes outgoing from received.
+    // Combined time+sender row, drawn in the compact font so the sender
+    // name has room; sender is only meaningful for incoming (outgoing is
+    // always "you", kept as the existing "> " marker, no name needed).
     DateTime dt(msg.timestamp);
+    DateTime now(_rtc->getCurrentTime());
+    bool is_today = dt.year() == now.year() && dt.month() == now.month() && dt.day() == now.day();
     char timebuf[16];
     bool outgoing = (msg.flags & MSG_LOG_FLAG_OUTGOING) != 0;
-    snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
-             dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
-    display.setCursor(0, 14);
+    if (is_today) {
+      snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d", outgoing ? "> " : "", dt.hour(), dt.minute());
+    } else {
+      snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
+               dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
+    }
     display.setColor(DisplayDriver::GREEN);
+    display.setCompactFont(true);
+    const int row_y = 21;   // the compact font draws upward from y -- keeps the row inside the old 14-25 band
+    display.setCursor(0, row_y);
     display.print(timebuf);
+    if (!outgoing) {
+      // _title is already the contact's name, UTF8-translated in setContact() --
+      // reuse it, ellipsized into whatever width is left after the timestamp.
+      // Two spaces' worth of plain (non-inverted) gap separate the timestamp
+      // from the badge, and the badge itself has its own inner padding on
+      // both sides (light fill extends past the text, not just wrapping it
+      // tightly) so the name reads as a proper tag, not text jammed against
+      // its own background edge. Only the name/badge is inverted -- the
+      // timestamp and the gap before the badge stay plain GREEN-on-background.
+      int time_w = display.getTextWidth(timebuf);
+      const int gap = display.getTextWidth(" ") * 2;   // extra plain space before the badge
+      const int badge_pad = 2;                          // inner white padding, both sides
+      int badge_x = time_w + gap;
+      int max_w = display.width() - badge_x - 2 * badge_pad - RIGHT_EDGE_MARGIN;
+      char ellipsized[40];
+      ellipsizeText(display, _title, max_w, ellipsized, sizeof(ellipsized));
+      int name_w = display.getTextWidth(ellipsized);
+      display.setColor(DisplayDriver::LIGHT);
+      display.fillRect(badge_x, 14, name_w + 2 * badge_pad, 8);
+      display.setColor(DisplayDriver::DARK);
+      display.setCursor(badge_x + badge_pad, row_y);
+      display.print(ellipsized);
+    }
+    display.setCompactFont(false);
 
     // msg.text is NOT guaranteed null-terminated beyond msg.text_len (see
     // MsgLog.h) -- copy exactly text_len bytes into a scratch buffer with
@@ -1194,6 +1978,7 @@ public:
 private:
   NavStack* _nav;
   UITask* _task;
+  mesh::RTCClock* _rtc;
   ContactInfo _contact;
   MsgLogKey _key;
   int _pos = 0;
@@ -1318,6 +2103,10 @@ public:
   static const int LINE_H = 8;
   static const int TEXT_TOP = 25;
   static const int VISIBLE_LINES = 4;
+  // Same defensive right-edge margin as ContactMessagesScreen's identical
+  // constant -- needed now that this row also draws an ellipsized sender
+  // name (see render()'s "Name: " split below).
+  static const int RIGHT_EDGE_MARGIN = 2;
 
   void setChannel(uint8_t channel_idx, const MsgLogKey& key, const char* channel_name) {
     _channel_idx = channel_idx;
@@ -1329,6 +2118,10 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
+    // Title row: normal font (Alex reverted the compact-font title change --
+    // only the timestamp row below, the message's own first line, gets the
+    // compact font; the title/channel-name row above it stays as it always
+    // was, see plans/message-header-redesign.md Decisions).
     display.setColor(DisplayDriver::YELLOW);
     display.setCursor(0, 0);
     display.print(_title);
@@ -1345,8 +2138,44 @@ public:
     char tmp[16];
     snprintf(tmp, sizeof(tmp), "%d/%d", _pos + 1, total);
     display.setColor(DisplayDriver::GREEN);
-    display.setCursor(display.width() - display.getTextWidth(tmp) - 2, 0);
+    display.setCursor(display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(tmp), 0);
     display.print(tmp);
+
+    // msg.text is NOT guaranteed null-terminated beyond msg.text_len (see
+    // MsgLog.h) -- copy exactly text_len bytes into a scratch buffer with
+    // an explicit terminator before it ever reaches translateUTF8ToBlocks(),
+    // which scans for NUL with a lookahead read. Done before the timestamp
+    // row below (not after, as an earlier draft had it) because that row
+    // now needs the sender name split out of this text first.
+    char text_scratch[MSG_LOG_TEXT_LEN + 1];
+    uint8_t text_len = msg.text_len > MSG_LOG_TEXT_LEN ? MSG_LOG_TEXT_LEN : msg.text_len;
+    memcpy(text_scratch, msg.text, text_len);
+    text_scratch[text_len] = 0;
+
+    char filtered_msg[sizeof(text_scratch)];
+    display.translateUTF8ToBlocks(filtered_msg, text_scratch, sizeof(filtered_msg));
+
+    // Channel/group messages have no structured per-sender field in the
+    // wire format (BaseChatMesh::onGroupDataRecv() decodes only
+    // [timestamp][txt_type][text]) -- but MyMesh::sendChannelMessage()
+    // bakes the sender's name into the text itself as "Name: message"
+    // before it ever goes over the air (see that method's own comment --
+    // every MeshCore client does the same when composing to a channel,
+    // since a channel broadcast has no other way to carry identity). So a
+    // sender name IS recoverable here, just from that text convention
+    // rather than a dedicated field -- split on the first ": " to pull it
+    // back out for the header row below, same idea as
+    // ContactMessagesScreen's sender display. No colon found (unexpected/
+    // malformed data) falls back to showing the whole text as the message
+    // body with no sender name, rather than guessing.
+    const char* sender_name = nullptr;
+    const char* body = filtered_msg;
+    char* sep = strstr(filtered_msg, ": ");
+    if (sep) {
+      *sep = 0;
+      sender_name = filtered_msg;
+      body = sep + 2;
+    }
 
     // Absolute time, not elapsed-since math -- msg.timestamp is this
     // device's own receive-time (see MyMesh::onChannelMessageRecv()), so
@@ -1354,35 +2183,51 @@ public:
     // On a b/w display DisplayDriver::Color's non-DARK values all render
     // identically (see that header's own comment) -- a text marker, not
     // a color, is what actually distinguishes outgoing from received here.
+    // No _rtc/is-today logic here -- this screen doesn't take a
+    // mesh::RTCClock* and doesn't need one.
     DateTime dt(msg.timestamp);
     char timebuf[16];
     bool outgoing = (msg.flags & MSG_LOG_FLAG_OUTGOING) != 0;
     snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
              dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
-    display.setCursor(0, 14);
     display.setColor(DisplayDriver::GREEN);
+    display.setCompactFont(true);
+    const int row_y = 21;
+    display.setCursor(0, row_y);
     display.print(timebuf);
-
-    // msg.text is NOT guaranteed null-terminated beyond msg.text_len (see
-    // MsgLog.h) -- copy exactly text_len bytes into a scratch buffer with
-    // an explicit terminator before it ever reaches translateUTF8ToBlocks(),
-    // which scans for NUL with a lookahead read.
-    char text_scratch[MSG_LOG_TEXT_LEN + 1];
-    uint8_t text_len = msg.text_len > MSG_LOG_TEXT_LEN ? MSG_LOG_TEXT_LEN : msg.text_len;
-    memcpy(text_scratch, msg.text, text_len);
-    text_scratch[text_len] = 0;
+    if (sender_name) {
+      // Same extra-gap + padded inverted badge treatment as
+      // ContactMessagesScreen's sender display -- see that screen's
+      // identical block for the rationale. Only the name/badge is
+      // inverted, not the timestamp or the gap before it.
+      int time_w = display.getTextWidth(timebuf);
+      const int gap = display.getTextWidth(" ") * 2;   // extra plain space before the badge
+      const int badge_pad = 2;                          // inner white padding, both sides
+      int badge_x = time_w + gap;
+      int max_w = display.width() - badge_x - 2 * badge_pad - RIGHT_EDGE_MARGIN;
+      char ellipsized[40];
+      ellipsizeText(display, sender_name, max_w, ellipsized, sizeof(ellipsized));
+      int name_w = display.getTextWidth(ellipsized);
+      display.setColor(DisplayDriver::LIGHT);
+      display.fillRect(badge_x, 14, name_w + 2 * badge_pad, 8);
+      display.setColor(DisplayDriver::DARK);
+      display.setCursor(badge_x + badge_pad, row_y);
+      display.print(ellipsized);
+    }
+    display.setCompactFont(false);
 
     display.setColor(DisplayDriver::LIGHT);
-    char filtered_msg[sizeof(text_scratch)];
-    display.translateUTF8ToBlocks(filtered_msg, text_scratch, sizeof(filtered_msg));
 
     // Reserve a narrow right-edge column for the scroll indicators drawn
     // below, so a full-width line of text never collides with them.
+    // `body` is the message with any "Name: " prefix already stripped
+    // above -- rendering `filtered_msg` here would repeat the sender name
+    // a second time, in the message body.
     int text_width = display.width() - 10;
-    int total_lines = renderScrolledText(display, filtered_msg, 0, 0, text_width, LINE_H, 0, 0);   // dry run: count only
+    int total_lines = renderScrolledText(display, body, 0, 0, text_width, LINE_H, 0, 0);   // dry run: count only
     if (_scroll_line > total_lines - VISIBLE_LINES) _scroll_line = total_lines - VISIBLE_LINES;
     if (_scroll_line < 0) _scroll_line = 0;
-    renderScrolledText(display, filtered_msg, 0, TEXT_TOP, text_width, LINE_H, _scroll_line, VISIBLE_LINES);
+    renderScrolledText(display, body, 0, TEXT_TOP, text_width, LINE_H, _scroll_line, VISIBLE_LINES);
 
     display.setColor(DisplayDriver::GREEN);
     if (_scroll_line > 0) {
@@ -1603,7 +2448,7 @@ public:
     } else {
       sprintf(tmp, "%dh", secs / (60*60));
     }
-    display.setCursor(display.width() - display.getTextWidth(tmp) - 2, 0);
+    display.setCursor(display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(tmp), 0);
     display.print(tmp);
 
     display.drawRect(0, 11, display.width(), 1);  // horiz line
@@ -1679,30 +2524,57 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   splash = new SplashScreen(this);
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
-  dummy = new DummyScreen(this);
 
   contact_detail = new ContactDetailScreen(&_nav, this);
   contact_list = new ContactListScreen(&_nav, (ContactDetailScreen*)contact_detail, &rtc_clock);
-  contact_messages = new ContactMessagesScreen(&_nav, this);
+  contact_messages = new ContactMessagesScreen(&_nav, this, &rtc_clock);
   channel_messages = new ChannelMessagesScreen(&_nav, this);
   channel_list = new ChannelListScreen(&_nav, (ChannelMessagesScreen*)channel_messages, this);
   text_editor = new HierarchicalTextEditorScreen(&_nav, this, node_prefs);
-  font_test = new FontTestScreen(this);   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
+
+  radio_confirm = new RadioApplyConfirmScreen(&_nav, this, node_prefs);
+  radio_advanced = new RadioAdvancedScreen(&_nav, node_prefs);
+
+  static_assert(RADIO_PRESETS_COUNT == 6, "radio_quick_items below has one hand-written MenuItem per RadioPresets.h entry -- update both together");
+  static MenuItem radio_quick_items[] = {
+    { RADIO_PRESETS[0].name, nullptr, act_radio_preset_0, this },
+    { RADIO_PRESETS[1].name, nullptr, act_radio_preset_1, this },
+    { RADIO_PRESETS[2].name, nullptr, act_radio_preset_2, this },
+    { RADIO_PRESETS[3].name, nullptr, act_radio_preset_3, this },
+    { RADIO_PRESETS[4].name, nullptr, act_radio_preset_4, this },
+    { RADIO_PRESETS[5].name, nullptr, act_radio_preset_5, this },
+  };
+  radio_quick_setup = new ListMenuScreen(&_nav, T(Str::RADIO_QUICK_SETUP), radio_quick_items, RADIO_PRESETS_COUNT);
+
+  static MenuItem radio_menu_items[] = {
+    { T(Str::RADIO_QUICK_SETUP), radio_quick_setup, nullptr, nullptr },
+    { T(Str::RADIO_ADVANCED),    radio_advanced,    nullptr, nullptr },
+  };
+  radio_menu = new ListMenuScreen(&_nav, T(Str::MENU_RADIO), radio_menu_items, 2);
+
+  radio_screen = new RadioScreen(&_nav, node_prefs, radio_menu);
+
+  time_screen = new TimeScreen(this, &rtc_clock);
+
+  device_info = new DeviceInfoScreen(&_nav);
+  tools_screen = new ToolsScreen(&_nav, this, node_prefs, device_info);
 
   static MenuItem root_items[] = {
     { T(Str::MENU_CONTACTS),    nullptr,       nullptr,          nullptr },   // target filled in below (contact_list not known until now)
     { T(Str::MENU_CHANNELS),    nullptr,       nullptr,          nullptr },   // target filled in below (channel_list not known until now)
     { T(Str::MENU_ADVERTS),     nullptr,       act_adverts,      this },
-    { T(Str::MENU_RADIO),       nullptr,       act_radio,        this },
+    { T(Str::MENU_RADIO),       nullptr,       nullptr,          nullptr },   // target filled in below (radio_screen not known until now)
     { T(Str::MENU_BLUETOOTH),   nullptr,       act_bluetooth,    this },
     { T(Str::MENU_TIME),        nullptr,       act_time,         this },
     { T(Str::MENU_SYSTEM),      nullptr,       act_system,       this },
     { T(Str::MENU_RENAME_NODE), nullptr,       act_rename_node,  this },
-    { T(Str::MENU_TOOLS),       nullptr,       act_tools,        this },
+    { T(Str::MENU_TOOLS),       nullptr,       nullptr,          nullptr },   // target filled in below (tools_screen not known until now)
     { T(Str::MENU_SHUTDOWN),    nullptr,       act_shutdown,     this },
   };
   root_items[0].target = contact_list;   // Contacts goes straight into the list now -- no "View all" submenu layer (mirrors Channels below)
   root_items[1].target = channel_list;   // Channels goes straight into the list now -- no "View all" submenu layer
+  root_items[3].target = radio_screen;   // Radio goes to its own screen now -- see RadioScreen above
+  root_items[8].target = tools_screen;   // Tools goes to its own screen now -- see ToolsScreen above
   menu = new ListMenuScreen(&_nav, T(Str::MAIN_MENU), root_items, 10);
 
   _nav.begin(this, &UITask::applyScreen, menu);
@@ -1808,11 +2680,6 @@ void UITask::gotoHomePage(uint8_t page) {
   setCurrScreen(home);
 }
 
-void UITask::gotoDummyScreen(const char* title) {
-  ((DummyScreen *) dummy)->setTitle(title);
-  setCurrScreen(dummy);
-}
-
 void UITask::gotoRenameNode() {
   auto* ed = (HierarchicalTextEditorScreen*) text_editor;
   ed->reset(HierarchicalTextEditorScreen::Purpose::RENAME_NODE, _node_prefs->node_name, sizeof(_node_prefs->node_name) - 1);
@@ -1844,8 +2711,15 @@ void UITask::gotoContactMessages(const ContactInfo& contact) {
   _nav.push(contact_messages);
 }
 
-void UITask::gotoFontTest() {   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
-  setCurrScreen(font_test);
+void UITask::gotoRadioConfirmPreset(int preset_idx) {
+  const RadioPreset& p = RADIO_PRESETS[preset_idx];
+  ((RadioApplyConfirmScreen *) radio_confirm)->stage(p.name, p.freq, p.bw, p.sf, p.cr);
+  _nav.push(radio_confirm);
+}
+
+void UITask::gotoTimeScreen() {
+  ((TimeScreen *) time_screen)->reload();   // always start from the current time, not a stale previous visit
+  setCurrScreen(time_screen);
 }
 
 /*
@@ -1887,11 +2761,17 @@ void UITask::loop() {
   char c = 0;
 #if UI_HAS_JOYSTICK
   // Only arm OK's double-click detection while the current screen actually
-  // wants it (e.g. the text editor's root menu) -- keeps every other OK
-  // press in the UI resolving instantly instead of paying the multi-click
-  // window's delay. See UIScreen::wantsOkDoubleClick()/KEY_ENTER_DOUBLE.
-  UIScreen* topScreen = _nav.current();
-  user_btn.setMultiClickWindow(topScreen && topScreen->wantsOkDoubleClick()
+  // wants it (e.g. the text editor's root menu, TimeScreen) -- keeps every
+  // other OK press in the UI resolving instantly instead of paying the
+  // multi-click window's delay. See UIScreen::wantsOkDoubleClick()/
+  // KEY_ENTER_DOUBLE. Deliberately checks 'curr' (the actually-displayed
+  // screen), not _nav.current() -- they agree for every NavStack-pushed
+  // screen (Radio, the text editor, Contacts, Channels: push() calls
+  // setCurrScreen() internally), but TimeScreen (like Bluetooth/Advert/
+  // GPS/Sensors) bypasses NavStack entirely via gotoTimeScreen()'s direct
+  // setCurrScreen() call, so _nav.current() would still be the main menu
+  // and its double-click would never arm.
+  user_btn.setMultiClickWindow(curr && curr->wantsOkDoubleClick()
                                   ? MomentaryButton::DEFAULT_MULTI_CLICK_WINDOW_MS : 0);
 
   int ev = user_btn.check();
@@ -1991,6 +2871,7 @@ void UITask::loop() {
     if (millis() >= _next_refresh && curr) {
       _display->startFrame();
       int delay_millis = curr->render(*_display);
+      renderBatteryIndicator(*_display, getBattMilliVolts());   // every screen, drawn on top
       if (millis() < _alert_expiry) {  // render alert popup
         _display->setTextSize(1);
         int y = _display->height() / 3;

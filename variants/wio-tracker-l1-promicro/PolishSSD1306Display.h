@@ -13,8 +13,8 @@
 // sufficient; no virtual/override needed.
 
 #include <helpers/ui/SSD1306Display.h>
-#include <Fonts/TomThumb.h>
 #include "../../examples/companion_radio/ui-handheld/PolishFont5x7.h"
+#include "../../examples/companion_radio/ui-handheld/CompactPolishFont.h"
 
 class PolishSSD1306Display : public SSD1306Display {
 public:
@@ -29,11 +29,12 @@ public:
 
   // Overrides the base's NULL (classic font) restore-point with
   // &PolishFont5x7, this board's actual normal font (set in begin() above).
-  // TomThumb itself is plain ASCII (no Polish glyphs) but that's fine --
-  // it's only ever used for short English/ASCII hint lines, never for
-  // contact names or message text.
+  // The compact font is CompactPolishFont (TomThumb-sized, with the same
+  // 18 Polish letters as PolishFont5x7 appended at 0x80-0x91) -- it renders
+  // contact names and message text too now, not just short English/ASCII
+  // hint lines (see plans/message-header-redesign.md).
   void setCompactFont(bool enable) override {
-    display.setFont(enable ? &TomThumb : &PolishFont5x7);
+    display.setFont(enable ? &CompactPolishFont : &PolishFont5x7);
   }
 
   // Overrides the base class's generic UTF-8-to-block-character fallback:

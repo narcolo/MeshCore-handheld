@@ -55,7 +55,6 @@ class UITask : public AbstractUITask {
   UIScreen* home;
   UIScreen* msg_preview;
   UIScreen* menu;
-  UIScreen* dummy;
   UIScreen* contact_list;
   UIScreen* contact_detail;
   UIScreen* contact_messages;
@@ -66,7 +65,14 @@ class UITask : public AbstractUITask {
   // a channel/contact message, each configured via a distinct goto*() below
   // rather than one separate near-duplicate screen class per use.
   UIScreen* text_editor;
-  UIScreen* font_test;   // TEMPORARY debug screen -- remove once PolishFont5x7 is confirmed correct
+  UIScreen* radio_screen;
+  UIScreen* radio_menu;
+  UIScreen* radio_quick_setup;
+  UIScreen* radio_advanced;
+  UIScreen* radio_confirm;
+  UIScreen* time_screen;
+  UIScreen* tools_screen;
+  UIScreen* device_info;
   UIScreen* curr;
 
   NavStack _nav;   // real push/pop navigation for the Contacts submenu tree (see Nav.h)
@@ -97,25 +103,17 @@ public:
   void gotoHomeScreen() { setCurrScreen(menu); }   // the vertical main menu IS the home screen
   void gotoMenuScreen();
   void gotoHomePage(uint8_t page);
-  void gotoDummyScreen(const char* title);
   void gotoRenameNode();
   void gotoAddHashtagChannel();
   void gotoComposeChannelMessage(uint8_t channel_idx);
   void gotoComposeContactMessage(const ContactInfo& recipient);
   void gotoContactMessages(const ContactInfo& contact);
-  void gotoFontTest();   // TEMPORARY -- remove once PolishFont5x7 is confirmed correct
+  void gotoRadioConfirmPreset(int preset_idx);   // stages RadioPresets.h[preset_idx] into radio_confirm and pushes it
+  void gotoTimeScreen();
   void showAlert(const char* text, int duration_millis);
   int  getMsgCount() const { return _msgcount; }
   bool hasDisplay() const { return _display != NULL; }
   bool isButtonPressed() const;
-
-  bool isBuzzerQuiet() { 
-#ifdef PIN_BUZZER
-    return buzzer.isQuiet();
-#else
-    return true;
-#endif
-  }
 
   void toggleBuzzer();
   // TODO: GPS not planned for this board — strip getGPSState()/toggleGPS() and the
