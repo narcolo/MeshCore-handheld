@@ -106,7 +106,7 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(_title);
     display.drawRect(0, 11, display.width(), 1);
@@ -116,17 +116,17 @@ public:
       if (idx >= _numItems) break;
       int y = 14 + vi * ROW_H;
       if (idx == _sel) {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
         display.fillRect(0, y, display.width(), ROW_H);
-        display.setColor(DisplayDriver::DARK);
+        display.setColor(UIColor::window_bkg);
       } else {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
       }
       display.setCursor(6, y + 2);
       display.print(_items[idx].label);
     }
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");

@@ -11,6 +11,21 @@
 #include <cstring>
 #include "helpers/ui/DisplayDriver.h"
 
+// No real DisplayDriver.cpp (SSD1306Display.cpp etc.) is linked into the
+// native test build, so UIColor's static members -- declared but not
+// defined in DisplayDriver.h -- need a definition somewhere. `inline` (C++17)
+// lets this header supply one without violating the one-definition rule
+// across the multiple test .cpp files that include it.
+inline ColorVal UIColor::window_bkg = 0;
+inline ColorVal UIColor::title_bkg = 1;
+inline ColorVal UIColor::title_txt = 2;
+inline ColorVal UIColor::primary_txt = 3;
+inline ColorVal UIColor::secondary_txt = 4;
+inline ColorVal UIColor::warning_txt = 5;
+inline ColorVal UIColor::popup_bkg = 6;
+inline ColorVal UIColor::popup_txt = 7;
+inline ColorVal UIColor::corp_blue = 8;
+
 class FakeDisplay : public DisplayDriver {
 public:
   static const int CHAR_W = 6;
@@ -21,9 +36,9 @@ public:
   void turnOn() override {}
   void turnOff() override {}
   void clear() override {}
-  void startFrame(Color = DARK) override { drawn.clear(); }
+  void startFrame(ColorVal = 0) override { drawn.clear(); }
   void setTextSize(int) override {}
-  void setColor(Color c) override { color = c; }
+  void setColor(ColorVal c) override { color = c; }
   void setCursor(int x, int y) override { cursor_x = x; cursor_y = y; }
   void print(const char* str) override { drawn += str; }
   void fillRect(int, int, int, int) override {}
@@ -33,7 +48,7 @@ public:
   void endFrame() override {}
 
   std::string drawn;
-  Color color = DARK;
+  ColorVal color = 0;
   int cursor_x = 0, cursor_y = 0;
 };
 

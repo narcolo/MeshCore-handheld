@@ -51,7 +51,7 @@ public:
   bool focusable() const override { return false; }
 
   void render(DisplayDriver& display, int x, int y, int w, bool focused) override {
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     display.setCursor(x, y);
     display.print(_text);
   }
@@ -71,7 +71,7 @@ public:
   ToggleWidget(const char* label, bool* value) : _label(label), _value(value) { }
 
   void render(DisplayDriver& display, int x, int y, int w, bool focused) override {
-    display.setColor(focused ? DisplayDriver::DARK : DisplayDriver::LIGHT);
+    display.setColor(focused ? UIColor::window_bkg : UIColor::primary_txt);
     display.setCursor(x, y);
     display.print(_label);
     display.drawTextRightAlign(x + w, y, *_value ? "on" : "off");
@@ -101,7 +101,7 @@ public:
     : _label(label), _value(value), _min(min), _max(max), _step(step), _suffix(suffix) { }
 
   void render(DisplayDriver& display, int x, int y, int w, bool focused) override {
-    display.setColor(focused ? DisplayDriver::DARK : DisplayDriver::LIGHT);
+    display.setColor(focused ? UIColor::window_bkg : UIColor::primary_txt);
     display.setCursor(x, y);
     display.print(_label);
     char buf[24];
@@ -201,9 +201,9 @@ public:
 
     // invert the cell under the cursor
     int cx = x + (cursor - _scroll) * char_w;
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.fillRect(cx, y, char_w, rowH - 1);
-    display.setColor(DisplayDriver::DARK);
+    display.setColor(UIColor::window_bkg);
     display.setCursor(cx, y);
     char one[2] = { value[cursor], 0 };
     display.print(one);
@@ -235,7 +235,7 @@ public:
     : _row(label), _buf(buf), _bufSize(bufSize), _charsetMode(charsetMode) { }
 
   void render(DisplayDriver& display, int x, int y, int w, bool focused) override {
-    display.setColor(focused ? DisplayDriver::DARK : DisplayDriver::LIGHT);
+    display.setColor(focused ? UIColor::window_bkg : UIColor::primary_txt);
     _row.render(display, x, y, w, rowHeight(), _buf, _editing ? _cursor : -1);
   }
 
@@ -375,7 +375,7 @@ public:
     : _label(label), _fn(fn), _ctx(ctx) { }
 
   void render(DisplayDriver& display, int x, int y, int w, bool focused) override {
-    display.setColor(focused ? DisplayDriver::DARK : DisplayDriver::LIGHT);
+    display.setColor(focused ? UIColor::window_bkg : UIColor::primary_txt);
     display.setCursor(x, y);
     display.print(_label);
   }
@@ -424,7 +424,7 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(_title);
     display.drawRect(0, 11, display.width(), 1);
@@ -435,13 +435,13 @@ public:
       int y = 14 + vi * ROW_H;
       bool focused = (idx == _focus);
       if (focused) {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
         display.fillRect(0, y, display.width(), ROW_H);
       }
       _widgets[idx]->render(display, 6, y + 2, display.width() - 12, focused);
     }
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");

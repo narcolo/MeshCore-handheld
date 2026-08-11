@@ -114,7 +114,7 @@ public:
                 : _state.mode() == KbMode::PUNCT ? Str::MODE_PUNCT
                 : Str::MODE_LOWER;
     snprintf(modeTag, sizeof(modeTag), "%s %s", langTag, T(modeStr));
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     display.drawTextRightAlign(display.width() - BATTERY_GUTTER_WIDTH, 0, modeTag);
 
     // Show the tail of the typed text (it only ever grows at the end),
@@ -145,10 +145,10 @@ public:
     int textAreaWidth = display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(modeTag) - 4;
     int start = total;
     while (start > 0 && display.getTextWidth(text + start - 1) <= textAreaWidth) start--;
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.setCursor(0, 0);
     display.print(text + start);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.print("_");   // cursor -- insertion is always at the end
 
     display.drawRect(0, 11, display.width(), 1);
@@ -185,9 +185,9 @@ public:
     // "active" element in this UI (ListMenuScreen's selected row,
     // drawDirOption()'s highlighted branch above): fill light, then draw
     // text in DARK so it "cuts out" of the bar.
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.fillRect(0, 56, display.width(), display.height() - 56);
-    display.setColor(DisplayDriver::DARK);
+    display.setColor(UIColor::window_bkg);
     // y=63 (the screen's last row), not 56 -- unlike PolishFont5x7 (authored
     // with yOffset=0 specifically to fake top-left-origin positioning), the
     // compact font is a normal baseline-anchored GFXfont: setCursor(x,y)
@@ -282,12 +282,12 @@ private:
 
   void drawDirOption(DisplayDriver& display, int x, int y, const char* text, bool highlighted, bool centered) {
     if (text[0] == 0) return;   // empty direction -- nothing to show, per spec
-    display.setColor(highlighted ? DisplayDriver::LIGHT : DisplayDriver::GREEN);
+    display.setColor(highlighted ? UIColor::primary_txt : UIColor::primary_txt);
     if (highlighted) {
       int w = display.getTextWidth(text);
       int hx = centered ? x - w / 2 : (x > display.width() / 2 ? x - w : x);
       display.fillRect(hx - 1, y - 1, w + 2, 10);
-      display.setColor(DisplayDriver::DARK);
+      display.setColor(UIColor::window_bkg);
       display.setCursor(hx, y);
       display.print(text);
     } else if (centered) {
@@ -451,20 +451,20 @@ public:
 
   int render(DisplayDriver& display) override {
     // meshcore logo
-    display.setColor(DisplayDriver::BLUE);
+    display.setColor(UIColor::corp_blue);
     int logoWidth = 128;
     display.drawXbm((display.width() - logoWidth) / 2, 3, meshcore_logo, logoWidth, 13);
 
     // meshcore website
     const char* website = "https://meshcore.io";
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.setTextSize(1);
     uint16_t websiteWidth = display.getTextWidth(website);
     display.setCursor((display.width() - websiteWidth) / 2, 22);
     display.print(website);
 
     // version info
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.setTextSize(1);
     display.drawTextCentered(display.width()/2, 35, _version_info);
 
@@ -489,11 +489,11 @@ public:
 static void drawChoice(DisplayDriver& display, int cx, int y, const char* label, bool highlighted) {
   int w = display.getTextWidth(label);
   if (highlighted) {
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.fillRect(cx - w / 2 - 3, y - 1, w + 6, 10);
-    display.setColor(DisplayDriver::DARK);
+    display.setColor(UIColor::window_bkg);
   } else {
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
   }
   display.drawTextCentered(cx, y, label);
 }
@@ -522,7 +522,7 @@ static void renderBatteryIndicator(DisplayDriver& display, uint16_t batteryMilli
   int iconHeight = 8;
   int iconX = display.width() - iconWidth - 4; // Position the icon near the top-right corner
   int iconY = 1;
-  display.setColor(DisplayDriver::GREEN);
+  display.setColor(UIColor::primary_txt);
 
   // battery outline
   display.drawRect(iconX, iconY, iconWidth, iconHeight);
@@ -606,7 +606,7 @@ public:
     char tmp[80];
     // node name
     display.setTextSize(1);
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     char filtered_name[sizeof(_node_prefs->node_name)];
     display.translateUTF8ToBlocks(filtered_name, _node_prefs->node_name, sizeof(filtered_name));
     display.setCursor(0, 0);
@@ -616,7 +616,7 @@ public:
     // render() -- see UITask::loop().
 
     if (_page == HomePage::FIRST) {
-      display.setColor(DisplayDriver::YELLOW);
+      display.setColor(UIColor::secondary_txt);
       display.setTextSize(2);
       sprintf(tmp, "MSG: %d", _task->getMsgCount());
       display.drawTextCentered(display.width() / 2, 20, tmp);
@@ -628,26 +628,26 @@ public:
         display.drawTextCentered(display.width() / 2, 54, tmp);
       #endif
       if (_task->hasConnection()) {
-        display.setColor(DisplayDriver::GREEN);
+        display.setColor(UIColor::primary_txt);
         display.setTextSize(1);
         display.drawTextCentered(display.width() / 2, 43, T(Str::CONNECTED));
 
       } else if (the_mesh.getBLEPin() != 0) { // BT pin
-        display.setColor(DisplayDriver::RED);
+        display.setColor(UIColor::warning_txt);
         display.setTextSize(2);
         sprintf(tmp, "Pin:%d", the_mesh.getBLEPin());
         display.drawTextCentered(display.width() / 2, 43, tmp);
       }
     } else if (_page == HomePage::BLUETOOTH) {
-      display.setColor(DisplayDriver::GREEN);
+      display.setColor(UIColor::primary_txt);
       display.drawXbm((display.width() - 32) / 2, 18,
-          _task->isSerialEnabled() ? bluetooth_on : bluetooth_off,
+          _task->isBluetoothEnabled() ? bluetooth_on : bluetooth_off,
           32, 32);
       display.setTextSize(1);
       snprintf(tmp, sizeof(tmp), "%s%s", T(Str::TOGGLE_PREFIX), pressLabel());
       display.drawTextCentered(display.width() / 2, 64 - 11, tmp);
     } else if (_page == HomePage::ADVERT) {
-      display.setColor(DisplayDriver::GREEN);
+      display.setColor(UIColor::primary_txt);
       display.drawXbm((display.width() - 32) / 2, 18, advert_icon, 32, 32);
       snprintf(tmp, sizeof(tmp), "%s%s", T(Str::ADVERT_PREFIX), pressLabel());
       display.drawTextCentered(display.width() / 2, 64 - 11, tmp);
@@ -763,7 +763,7 @@ public:
       else sensors_scroll_offset = 0;
 #endif
     } else if (_page == HomePage::SHUTDOWN) {
-      display.setColor(DisplayDriver::GREEN);
+      display.setColor(UIColor::primary_txt);
       display.setTextSize(1);
       if (_shutdown_init) {
         display.drawTextCentered(display.width() / 2, 34, T(Str::HIBERNATING));
@@ -782,10 +782,10 @@ public:
       return true;
     }
     if (c == KEY_ENTER && _page == HomePage::BLUETOOTH) {
-      if (_task->isSerialEnabled()) {  // toggle Bluetooth on/off
-        _task->disableSerial();
+      if (_task->isBluetoothEnabled()) {  // toggle Bluetooth on/off
+        _task->disableBluetooth();
       } else {
-        _task->enableSerial();
+        _task->enableBluetooth();
       }
       return true;
     }
@@ -830,13 +830,13 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(T(Str::MENU_RADIO));
     display.drawRect(0, 11, display.width(), 1);
 
     char tmp[40];
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.setCursor(0, 16);
     sprintf(tmp, "FQ: %06.3f   SF: %d", _prefs->freq, _prefs->sf);
     display.print(tmp);
@@ -854,9 +854,9 @@ public:
     display.print(tmp);
 
     // Inverted compact hint bar -- same convention as HierarchicalTextEditorScreen.
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.fillRect(0, 56, display.width(), display.height() - 56);
-    display.setColor(DisplayDriver::DARK);
+    display.setColor(UIColor::window_bkg);
     display.setCompactFont(true);
     display.setCursor(0, 63);
     display.print("OK=configure  Back=menu");
@@ -893,12 +893,12 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(T(Str::RADIO_APPLY_PRESET));
     display.drawRect(0, 11, display.width(), 1);
 
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.setCursor(0, 14);
     display.print(_name);
 
@@ -995,7 +995,7 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(T(Str::RADIO_ADVANCED));
     display.drawRect(0, 11, display.width(), 1);
@@ -1007,11 +1007,11 @@ public:
       int y = 14 + vi * ROW_H;
 
       if (idx == _sel) {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
         display.fillRect(0, y, display.width(), ROW_H);
-        display.setColor(DisplayDriver::DARK);
+        display.setColor(UIColor::window_bkg);
       } else {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
       }
       display.setCursor(6, y + 2);
       display.print(fieldLabel((Field)idx));
@@ -1027,7 +1027,7 @@ public:
       }
     }
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");
@@ -1037,9 +1037,9 @@ public:
       display.print("v");
     }
 
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.fillRect(0, 56, display.width(), display.height() - 56);
-    display.setColor(DisplayDriver::DARK);
+    display.setColor(UIColor::window_bkg);
     display.setCompactFont(true);
     display.setCursor(0, 63);
     display.print(_editing ? "U/D=adjust  OK=apply  Back=cancel" : "OK=edit  Back=exit");
@@ -1218,14 +1218,14 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(T(Str::MENU_TIME));
     display.drawRect(0, 11, display.width(), 1);
 
     if (_confirming) {
       char tmp[24];
-      display.setColor(DisplayDriver::LIGHT);
+      display.setColor(UIColor::primary_txt);
       display.setCursor(0, 16);
       snprintf(tmp, sizeof(tmp), "%04d-%02d-%02d", _year, _month, _day);
       display.print(tmp);
@@ -1236,9 +1236,9 @@ public:
       drawChoice(display, display.width() / 4, 45, T(Str::RADIO_APPLY), _confirm_choice_set && _confirm_apply);
       drawChoice(display, (display.width() * 3) / 4, 45, T(Str::ACTION_CANCEL), _confirm_choice_set && !_confirm_apply);
 
-      display.setColor(DisplayDriver::LIGHT);
+      display.setColor(UIColor::primary_txt);
       display.fillRect(0, 56, display.width(), display.height() - 56);
-      display.setColor(DisplayDriver::DARK);
+      display.setColor(UIColor::window_bkg);
       display.setCompactFont(true);
       display.setCursor(0, 63);
       display.print("L/R pick  OK=confirm  Back=cancel");
@@ -1253,11 +1253,11 @@ public:
       int y = 14 + vi * ROW_H;
 
       if (idx == _sel) {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
         display.fillRect(0, y, display.width(), ROW_H);
-        display.setColor(DisplayDriver::DARK);
+        display.setColor(UIColor::window_bkg);
       } else {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
       }
       display.setCursor(6, y + 2);
       display.print(fieldLabel((Field)idx));
@@ -1273,7 +1273,7 @@ public:
       }
     }
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");
@@ -1283,9 +1283,9 @@ public:
       display.print("v");
     }
 
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.fillRect(0, 56, display.width(), display.height() - 56);
-    display.setColor(DisplayDriver::DARK);
+    display.setColor(UIColor::window_bkg);
     display.setCompactFont(true);
     display.setCursor(0, 63);
     display.print(_editing ? "U/D=adjust  OK/Back=done" : "OK=edit  2xOK=save  Back=exit");
@@ -1415,13 +1415,13 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print("Device info");
     display.drawRect(0, 11, display.width(), 1);
 
     char tmp[32];
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     display.setCursor(0, 14);
     snprintf(tmp, sizeof(tmp), "%s  %s", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
     display.print(tmp);
@@ -1467,7 +1467,7 @@ public:
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(T(Str::MENU_TOOLS));
     display.drawRect(0, 11, display.width(), 1);
@@ -1478,11 +1478,11 @@ public:
       int y = 14 + vi * ROW_H;
 
       if (idx == _sel) {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
         display.fillRect(0, y, display.width(), ROW_H);
-        display.setColor(DisplayDriver::DARK);
+        display.setColor(UIColor::window_bkg);
       } else {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
       }
       display.setCursor(6, y + 2);
       display.print(rowLabel((Row)idx));
@@ -1491,7 +1491,7 @@ public:
       if (value) display.drawTextRightAlign(display.width() - 4, y + 2, value);
     }
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");
@@ -1518,7 +1518,7 @@ public:
     if (c == KEY_ENTER) {
       switch ((Row)_sel) {
         case R_CLIENT_REPEAT:
-          _prefs->client_repeat = _prefs->client_repeat ? 0 : 1;
+          _prefs->setRepeatEn(!_prefs->isRepeatEn());
           the_mesh.savePrefs();
           break;
         case R_RX_GAIN:
@@ -1552,7 +1552,7 @@ private:
 
   const char* rowValue(Row r) {
     switch (r) {
-      case R_CLIENT_REPEAT: return _prefs->client_repeat ? "ON" : "OFF";
+      case R_CLIENT_REPEAT: return _prefs->isRepeatEn() ? "ON" : "OFF";
       case R_RX_GAIN:       return _prefs->rx_boosted_gain ? "Boost" : "Normal";
       default:              return nullptr;   // action rows -- no value column
     }
@@ -1852,7 +1852,7 @@ public:
     // only the timestamp+sender row below, the message's own first line,
     // gets the compact font; the title/contact-name row above it stays as
     // it always was, see plans/message-header-redesign.md Decisions).
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(_title);
     display.drawRect(0, 11, display.width(), 1);
@@ -1860,14 +1860,14 @@ public:
     MsgLogRecord msg;
     int filled = 0, total = 0;
     if (!the_mesh.getVisibleMessagePage(_key, _pos, &msg, 1, filled, total) || filled == 0) {
-      display.setColor(DisplayDriver::LIGHT);
+      display.setColor(UIColor::primary_txt);
       display.drawTextCentered(display.width() / 2, 30, T(Str::NO_MESSAGES_YET));
       return 2000;
     }
 
     char tmp[16];
     snprintf(tmp, sizeof(tmp), "%d/%d", _pos + 1, total);
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     display.setCursor(display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(tmp), 0);
     display.print(tmp);
 
@@ -1889,7 +1889,7 @@ public:
       snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
                dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
     }
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     display.setCompactFont(true);
     const int row_y = 21;   // the compact font draws upward from y -- keeps the row inside the old 14-25 band
     display.setCursor(0, row_y);
@@ -1911,9 +1911,9 @@ public:
       char ellipsized[40];
       ellipsizeText(display, _title, max_w, ellipsized, sizeof(ellipsized));
       int name_w = display.getTextWidth(ellipsized);
-      display.setColor(DisplayDriver::LIGHT);
+      display.setColor(UIColor::primary_txt);
       display.fillRect(badge_x, 14, name_w + 2 * badge_pad, 8);
-      display.setColor(DisplayDriver::DARK);
+      display.setColor(UIColor::window_bkg);
       display.setCursor(badge_x + badge_pad, row_y);
       display.print(ellipsized);
     }
@@ -1928,7 +1928,7 @@ public:
     memcpy(text_scratch, msg.text, text_len);
     text_scratch[text_len] = 0;
 
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     char filtered_msg[sizeof(text_scratch)];
     display.translateUTF8ToBlocks(filtered_msg, text_scratch, sizeof(filtered_msg));
 
@@ -1940,7 +1940,7 @@ public:
     if (_scroll_line < 0) _scroll_line = 0;
     renderScrolledText(display, filtered_msg, 0, TEXT_TOP, text_width, LINE_H, _scroll_line, VISIBLE_LINES);
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_scroll_line > 0) {
       display.setCursor(display.width() - 8, TEXT_TOP);
       display.print("^");
@@ -2002,13 +2002,13 @@ public:
     int n = the_mesh.getNumContacts();
 
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(T(Str::MENU_CONTACTS));
     display.drawRect(0, 11, display.width(), 1);
 
     if (n == 0) {
-      display.setColor(DisplayDriver::LIGHT);
+      display.setColor(UIColor::primary_txt);
       display.drawTextCentered(display.width() / 2, 30, T(Str::NO_CONTACTS_YET));
       return 2000;
     }
@@ -2023,11 +2023,11 @@ public:
       the_mesh.getContactByIdx(idx, c);
       int y = 14 + vi * ROW_H;
       if (idx == _sel) {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
         display.fillRect(0, y, display.width(), ROW_H);
-        display.setColor(DisplayDriver::DARK);
+        display.setColor(UIColor::window_bkg);
       } else {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
       }
       char filtered_name[sizeof(c.name)];
       display.translateUTF8ToBlocks(filtered_name, c.name, sizeof(filtered_name));
@@ -2035,7 +2035,7 @@ public:
       display.print(filtered_name);
     }
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");
@@ -2122,7 +2122,7 @@ public:
     // only the timestamp row below, the message's own first line, gets the
     // compact font; the title/channel-name row above it stays as it always
     // was, see plans/message-header-redesign.md Decisions).
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(_title);
     display.drawRect(0, 11, display.width(), 1);
@@ -2130,14 +2130,14 @@ public:
     MsgLogRecord msg;
     int filled = 0, total = 0;
     if (!the_mesh.getVisibleMessagePage(_key, _pos, &msg, 1, filled, total) || filled == 0) {
-      display.setColor(DisplayDriver::LIGHT);
+      display.setColor(UIColor::primary_txt);
       display.drawTextCentered(display.width() / 2, 30, T(Str::NO_MESSAGES_YET));
       return 2000;
     }
 
     char tmp[16];
     snprintf(tmp, sizeof(tmp), "%d/%d", _pos + 1, total);
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     display.setCursor(display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(tmp), 0);
     display.print(tmp);
 
@@ -2190,7 +2190,7 @@ public:
     bool outgoing = (msg.flags & MSG_LOG_FLAG_OUTGOING) != 0;
     snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
              dt.hour(), dt.minute(), dt.day(), monthAbbrev(dt.month()));
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     display.setCompactFont(true);
     const int row_y = 21;
     display.setCursor(0, row_y);
@@ -2208,15 +2208,15 @@ public:
       char ellipsized[40];
       ellipsizeText(display, sender_name, max_w, ellipsized, sizeof(ellipsized));
       int name_w = display.getTextWidth(ellipsized);
-      display.setColor(DisplayDriver::LIGHT);
+      display.setColor(UIColor::primary_txt);
       display.fillRect(badge_x, 14, name_w + 2 * badge_pad, 8);
-      display.setColor(DisplayDriver::DARK);
+      display.setColor(UIColor::window_bkg);
       display.setCursor(badge_x + badge_pad, row_y);
       display.print(ellipsized);
     }
     display.setCompactFont(false);
 
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
 
     // Reserve a narrow right-edge column for the scroll indicators drawn
     // below, so a full-width line of text never collides with them.
@@ -2229,7 +2229,7 @@ public:
     if (_scroll_line < 0) _scroll_line = 0;
     renderScrolledText(display, body, 0, TEXT_TOP, text_width, LINE_H, _scroll_line, VISIBLE_LINES);
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_scroll_line > 0) {
       display.setCursor(display.width() - 8, TEXT_TOP);
       display.print("^");
@@ -2299,7 +2299,7 @@ public:
     int rows = n + 1; // +1 for the trailing "+ Add channel" row
 
     display.setTextSize(1);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     display.setCursor(0, 0);
     display.print(T(Str::CHANNELS_TITLE));
     display.drawRect(0, 11, display.width(), 1);
@@ -2312,11 +2312,11 @@ public:
       if (row >= rows) break;
       int y = 14 + vi * ROW_H;
       if (row == _sel) {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
         display.fillRect(0, y, display.width(), ROW_H);
-        display.setColor(DisplayDriver::DARK);
+        display.setColor(UIColor::window_bkg);
       } else {
-        display.setColor(DisplayDriver::LIGHT);
+        display.setColor(UIColor::primary_txt);
       }
       display.setCursor(6, y + 2);
       if (row < n) {
@@ -2330,7 +2330,7 @@ public:
       }
     }
 
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     if (_top > 0) {
       display.setCursor(display.width() - 8, 14);
       display.print("^");
@@ -2434,7 +2434,7 @@ public:
     char tmp[16];
     display.setCursor(0, 0);
     display.setTextSize(1);
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(UIColor::primary_txt);
     sprintf(tmp, "Unread: %d", num_unread);
     display.print(tmp);
 
@@ -2454,13 +2454,13 @@ public:
     display.drawRect(0, 11, display.width(), 1);  // horiz line
 
     display.setCursor(0, 14);
-    display.setColor(DisplayDriver::YELLOW);
+    display.setColor(UIColor::secondary_txt);
     char filtered_origin[sizeof(p->origin)];
     display.translateUTF8ToBlocks(filtered_origin, p->origin, sizeof(filtered_origin));
     display.print(filtered_origin);
 
     display.setCursor(0, 25);
-    display.setColor(DisplayDriver::LIGHT);
+    display.setColor(UIColor::primary_txt);
     char filtered_msg[sizeof(p->msg)];
     display.translateUTF8ToBlocks(filtered_msg, p->msg, sizeof(filtered_msg));
     display.printWordWrap(filtered_msg, display.width());
@@ -2876,9 +2876,9 @@ void UITask::loop() {
         _display->setTextSize(1);
         int y = _display->height() / 3;
         int p = _display->height() / 32;
-        _display->setColor(DisplayDriver::DARK);
+        _display->setColor(UIColor::popup_bkg);
         _display->fillRect(p, y, _display->width() - p*2, y);
-        _display->setColor(DisplayDriver::LIGHT);  // draw box border
+        _display->setColor(UIColor::popup_txt);  // draw box border
         _display->drawRect(p, y, _display->width() - p*2, y);
         _display->drawTextCentered(_display->width() / 2, y + p*3, _alert);
         _next_refresh = _alert_expiry;   // will need refresh when alert is dismissed
@@ -2915,7 +2915,7 @@ void UITask::loop() {
         if (_display != NULL) {
           _display->startFrame();
           _display->setTextSize(2);
-          _display->setColor(DisplayDriver::RED);
+          _display->setColor(UIColor::warning_txt);
           _display->drawTextCentered(_display->width() / 2, 20, T(Str::LOW_BATTERY));
           _display->drawTextCentered(_display->width() / 2, 40, T(Str::SHUTTING_DOWN));
           _display->endFrame();
