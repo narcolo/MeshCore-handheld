@@ -60,11 +60,16 @@ class UITask : public AbstractUITask {
   UIScreen* contact_messages;
   UIScreen* channel_list;
   UIScreen* channel_messages;
-  // Single shared hierarchical joystick text editor (HierarchicalTextEditorScreen)
-  // -- reused for renaming this node, adding a hashtag channel, and composing
-  // a channel/contact message, each configured via a distinct goto*() below
-  // rather than one separate near-duplicate screen class per use.
-  UIScreen* text_editor;
+  // Two interchangeable text-entry screens, both implementing TextEntryScreen
+  // (see TextEntryScreen.h) -- reused for renaming this node, adding a
+  // hashtag channel, and composing a channel/contact message, each
+  // configured via a distinct goto*() below rather than one separate
+  // near-duplicate screen class per use. Which one is actually pushed is
+  // decided per-call by activeTextEditor(), based on NodePrefs::keyboard_style_t9
+  // (see ToolsScreen's "Keyboard" row) -- both are always constructed, so
+  // switching the setting takes effect immediately, no rebuild needed.
+  UIScreen* text_editor;       // HierarchicalTextEditorScreen (4-direction drill-down tree)
+  UIScreen* t9_text_editor;    // T9GridTextEditorScreen (QWERTY grid, wio.bin-style)
   UIScreen* radio_screen;
   UIScreen* radio_menu;
   UIScreen* radio_quick_setup;
@@ -86,6 +91,10 @@ class UITask : public AbstractUITask {
   char handleTripleClick(char c);
 
   void setCurrScreen(UIScreen* c);
+
+  // Returns text_editor or t9_text_editor, cast to their shared interface,
+  // based on NodePrefs::keyboard_style_t9 -- see the field comment above.
+  class TextEntryScreen* activeTextEditor();
 
   // NavStack::ApplyFn trampoline -- static so it can be passed as a plain
   // function pointer, but still a member so it can reach private setCurrScreen().

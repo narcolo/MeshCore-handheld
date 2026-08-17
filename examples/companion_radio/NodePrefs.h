@@ -38,6 +38,22 @@ public:
   uint8_t autoadd_max_hops = 0;  // 0 = no limit, 1 = direct (0 hops), N = up to N-1 hops (max 64)
   char default_scope_name[31];
   uint8_t default_scope_key[16];
+  // Display-only offset from the mesh's shared UTC clock, in minutes (so
+  // half/quarter-hour zones -- India +330, Nepal +345, Newfoundland -150 --
+  // are representable, not just whole hours). Every timestamp on the wire,
+  // in ACKs, in replay/dedup checks, and in the RTC itself stays true UTC;
+  // this is only ever added when formatting a DateTime for the screen, and
+  // subtracted back out when the user edits a wall-clock value in
+  // TimeScreen, so two nodes in different zones still agree on ordering.
+  int16_t tz_offset_minutes = 0;
+  // Which on-device joystick text editor is active: false = the original
+  // HierarchicalTextEditorScreen (4-direction drill-down tree), true =
+  // T9GridTextEditorScreen (QWERTY grid, see UITask::activeTextEditor()).
+  // Both screens are always built; this only decides which one gotoX()
+  // pushes, so flipping it (ToolsScreen's "Keyboard" row) takes effect
+  // immediately, no rebuild. Defaults to the grid -- the hierarchical tree
+  // editor remains available as a fallback via that same Tools row.
+  bool keyboard_style_t9 = true;
 
 private:
   class RadioPrefs : public ConfigSerializer {  // COPIED from CommonCLI (for now)
@@ -105,6 +121,13 @@ private:
       def("vibe_q", _parent->vibe_quiet);
       def("auto_add", _parent->autoadd_config);    // bitmask for auto-add contacts config
       def("man_add", _parent->manual_add_contacts);
+      def("tz_min", _parent->tz_offset_minutes);
+      // NOTE: key names here must be pure ConfigSerializer.cpp::is_key_char()
+      // (A-Z, a-z, _ -- NO digits). A digit anywhere in a key silently
+      // aborts the ENTIRE loadSerial() parse from that point on (not just
+      // this one field) -- this exact bug shipped once already as "kb_t9",
+      // which also broke tel_base/tel_loc/tel_env loading below it.
+      def("kb_grid", _parent->keyboard_style_t9);
       def("tel_base", _parent->telemetry_mode_base);
       def("tel_loc", _parent->telemetry_mode_loc);
       def("tel_env", _parent->telemetry_mode_env);

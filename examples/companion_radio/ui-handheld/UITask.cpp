@@ -36,8 +36,24 @@ static const char* pressLabel() {
 #endif
 }
 
+// The RTC (and every timestamp on the wire, in ACKs, in replay/dedup
+// checks) stays true UTC -- see NodePrefs::tz_offset_minutes's comment.
+// These are the only two places that offset is allowed to touch a
+// timestamp: converting a UTC epoch to what the screen should show, and
+// converting a wall-clock value the user just typed back to UTC before
+// it's ever written to the RTC. Every on-screen DateTime goes through one
+// of these, never raw epoch seconds.
+static uint32_t utcToLocal(uint32_t utc, const NodePrefs* prefs) {
+  return (uint32_t)((int64_t)utc + (int64_t)prefs->tz_offset_minutes * 60);
+}
+static uint32_t localToUtc(uint32_t local, const NodePrefs* prefs) {
+  return (uint32_t)((int64_t)local - (int64_t)prefs->tz_offset_minutes * 60);
+}
+
 #include "icons.h"
+#include "TextEntryScreen.h"
 #include "TextInputState.h"
+#include "T9InputState.h"
 
 // Width any screen's own top-right corner content (a page counter, a mode
 // tag, ...) needs to stay clear of, now that the battery indicator is
@@ -74,9 +90,8 @@ static const int BATTERY_GUTTER_WIDTH = 22;
 // re-encoded via translateBlocksToUTF8() before it's used for anything
 // that needs real UTF-8 (saving, hashing, sending) -- exactly the same
 // boundary the earlier compose screens already established.
-class HierarchicalTextEditorScreen : public UIScreen {
+class HierarchicalTextEditorScreen : public TextEntryScreen {
 public:
-  enum class Purpose { RENAME_NODE, ADD_HASHTAG_CHANNEL, COMPOSE_CHANNEL_MESSAGE, COMPOSE_CONTACT_MESSAGE };
   static const int BUF_CAP = 160;   // matches MSG_LOG_TEXT_LEN, the largest of the four uses
 
   HierarchicalTextEditorScreen(NavStack* nav, UITask* task, NodePrefs* prefs)
@@ -84,7 +99,7 @@ public:
 
   // prefill_utf8: existing text to start from (real UTF-8, e.g. straight
   // from NodePrefs::node_name), or nullptr/"" for blank.
-  void reset(Purpose purpose, const char* prefill_utf8, int max_len) {
+  void reset(Purpose purpose, const char* prefill_utf8, int max_len) override {
     _purpose = purpose;
     int cap = max_len < BUF_CAP ? max_len + 1 : BUF_CAP;
     if (cap > BUF_CAP) cap = BUF_CAP;
@@ -95,8 +110,8 @@ public:
       _state.seedText(decoded);
     }
   }
-  void setChannelIdx(uint8_t idx) { _channel_idx = idx; }
-  void setRecipient(const ContactInfo& c) { _recipient = c; }
+  void setChannelIdx(uint8_t idx) override { _channel_idx = idx; }
+  void setRecipient(const ContactInfo& c) override { _recipient = c; }
 
   int render(DisplayDriver& display) override {
     display.setTextSize(1);
@@ -427,6 +442,329 @@ private:
   ContactInfo _recipient;
   char _buf[BUF_CAP];
   TextInputState _state;
+};
+
+// ---------------------------------------------------------------------
+// T9GridTextEditorScreen -- the QWERTY-grid joystick text editor. Second
+// implementation of TextEntryScreen, alongside HierarchicalTextEditorScreen
+// above; UITask::activeTextEditor() picks between the two per
+// NodePrefs::keyboard_style_t9 (see the "Keyboard" row in ToolsScreen).
+//
+// All grid/character data lives in T9Layout.h; all navigation state lives
+// in T9InputState (unit-tested headless in
+// test/test_ui_handheld/test_t9_keyboard.cpp) -- this class only turns
+// that state into pixels, mirroring HierarchicalTextEditorScreen's own
+// split and, deliberately, much of its rendering vocabulary (mode tag,
+// tail-truncated preview line, compact-font hint bar) so the two editors
+// read as siblings rather than unrelated screens.
+//
+// finish()/doRename()/doAddHashtagChannel()/doComposeChannel()/
+// doComposeContact() are intentionally duplicated from
+// HierarchicalTextEditorScreen rather than factored into a shared base --
+// small, and keeps each editor's save/send behavior independently
+// readable and independently changeable.
+class T9GridTextEditorScreen : public TextEntryScreen {
+public:
+  static const int BUF_CAP = 160;   // matches MSG_LOG_TEXT_LEN, same as the hierarchical editor
+
+  T9GridTextEditorScreen(NavStack* nav, UITask* task, NodePrefs* prefs)
+    : _nav(nav), _task(task), _prefs(prefs) {}
+
+  void reset(Purpose purpose, const char* prefill_utf8, int max_len) override {
+    _purpose = purpose;
+    int cap = max_len < BUF_CAP ? max_len + 1 : BUF_CAP;
+    if (cap > BUF_CAP) cap = BUF_CAP;
+    _state.reset(_buf, cap, max_len);
+    if (prefill_utf8 && prefill_utf8[0]) {
+      char decoded[BUF_CAP];
+      display.translateUTF8ToBlocks(decoded, prefill_utf8, sizeof(decoded));
+      _state.seedText(decoded);
+    }
+  }
+  void setChannelIdx(uint8_t idx) override { _channel_idx = idx; }
+  void setRecipient(const ContactInfo& c) override { _recipient = c; }
+
+  int render(DisplayDriver& display) override {
+    display.setTextSize(1);
+
+    char modeTag[16];
+#ifdef LANG_PL
+    const char* langTag = "PL";
+#else
+    const char* langTag = "EN";
+#endif
+    Str modeStr = _state.mode() == KbMode::UPPER ? Str::MODE_UPPER
+                : _state.mode() == KbMode::DIGITS ? Str::MODE_DIGITS
+                : _state.mode() == KbMode::PUNCT ? Str::MODE_PUNCT
+                : Str::MODE_LOWER;
+    snprintf(modeTag, sizeof(modeTag), "%s %s", langTag, T(modeStr));
+    display.setColor(UIColor::primary_txt);
+    display.drawTextRightAlign(display.width() - BATTERY_GUTTER_WIDTH, 0, modeTag);
+
+    // Tail-truncated preview + escaped-newline handling, identical
+    // technique to HierarchicalTextEditorScreen::render() (see its comment).
+    char previewBuf[BUF_CAP * 2];
+    {
+      const char* raw = _state.text();
+      size_t oi = 0;
+      for (size_t ri = 0; raw[ri] != 0 && oi + 2 < sizeof(previewBuf); ri++) {
+        if (raw[ri] == '\n') { previewBuf[oi++] = '\\'; previewBuf[oi++] = 'n'; }
+        else previewBuf[oi++] = raw[ri];
+      }
+      previewBuf[oi] = 0;
+    }
+    const char* text = previewBuf;
+    int total = (int)strlen(text);
+    int textAreaWidth = display.width() - BATTERY_GUTTER_WIDTH - display.getTextWidth(modeTag) - 4;
+    int start = total;
+    while (start > 0 && display.getTextWidth(text + start - 1) <= textAreaWidth) start--;
+    display.setColor(UIColor::primary_txt);
+    display.setCursor(0, 0);
+    display.print(text + start);
+    display.setColor(UIColor::secondary_txt);
+    display.print("_");
+
+    display.drawRect(0, 11, display.width(), 1);
+
+    switch (_state.phase()) {
+      case T9Phase::DIACRITIC_SELECT: drawDiacriticOverlay(display); break;
+      case T9Phase::MODE_SELECT:      drawModeMenu(display); break;
+      case T9Phase::FINISH_CONFIRM:   drawFinishConfirm(display); break;
+      case T9Phase::NAVIGATING:
+      default:                        drawGrid(display); break;
+    }
+
+    const char* hint;
+    switch (_state.phase()) {
+      case T9Phase::DIACRITIC_SELECT: hint = "L/U prev R/D next OK=ins"; break;
+      case T9Phase::MODE_SELECT:      hint = "OK=switch  Back=cancel"; break;
+      case T9Phase::FINISH_CONFIRM:   hint = "pick, then OK"; break;
+      default:                        hint = "OK=ins hold=accent Back/2x=finish"; break;
+    }
+    display.setColor(UIColor::primary_txt);
+    display.fillRect(0, 56, display.width(), display.height() - 56);
+    display.setColor(UIColor::window_bkg);
+    display.setCompactFont(true);
+    display.setCursor(0, 63);
+    display.print(hint);
+    display.setCompactFont(false);
+
+    return 150;
+  }
+
+  bool handleInput(char c) override {
+    auto result = _state.handleKey(c);
+    if (_state.consumeTextFullFlag()) _task->showAlert(T(Str::TEXT_FULL), 1000);
+    if (result == T9InputState::Result::FINISHED) finish();
+    else if (result == T9InputState::Result::CANCELLED) _nav->pop();
+    return true;
+  }
+
+  // NAVIGATING is this editor's only "root"-equivalent position (a grid
+  // has no depth to be partway into), so double-click OK is armed there
+  // and only there -- same scoping idea as HierarchicalTextEditorScreen's
+  // atRoot(), just always true outside the three sub-phases.
+  bool wantsOkDoubleClick() const override { return _state.phase() == T9Phase::NAVIGATING; }
+
+private:
+  void drawGrid(DisplayDriver& display) {
+    int cellW = display.width() / T9_COLS;
+    int gridTop = 13;
+    int cellH = (56 - gridTop) / T9_ROWS;
+    for (int r = 0; r < T9_ROWS; r++) {
+      for (int c = 0; c < T9_COLS; c++) {
+        bool isBackspace = _state.cellIsBackspace(r, c);
+        char ch = _state.cellChar(r, c);
+        if (ch == 0 && !isBackspace) continue;
+        int x = c * cellW, y = gridTop + r * cellH;
+        bool sel = (r == _state.gridRow() && c == _state.gridCol());
+        display.setColor(sel ? UIColor::window_bkg : UIColor::primary_txt);
+        if (sel) {
+          display.setColor(UIColor::primary_txt);
+          display.fillRect(x, y, cellW - 1, cellH - 1);
+          display.setColor(UIColor::window_bkg);
+        }
+        if (isBackspace) {
+          display.drawTextCentered(x + cellW / 2, y + 1, "<-");
+        } else {
+          char buf[2] = { (char)(ch == ' ' ? '_' : ch), 0 };
+          display.drawTextCentered(x + cellW / 2, y + 1, buf);
+        }
+
+        // Small dot in the cell's bottom-right corner marks letters that
+        // have a Polish accent reachable via long-press ENTER -- otherwise
+        // that gesture is invisible/undiscoverable. Drawn in whichever
+        // color is already active (contrasts correctly whether or not
+        // this cell is the selected/inverted one).
+        if (_state.cellHasAccent(r, c)) {
+          display.fillRect(x + cellW - 3, y + cellH - 3, 2, 2);
+        }
+      }
+    }
+  }
+
+  void drawDiacriticOverlay(DisplayDriver& display) {
+    char buf[2] = { _state.diacriticHighlighted(), 0 };
+    int cx = display.width() / 2, cy = 28;
+    display.setColor(UIColor::primary_txt);
+    int w = display.getTextWidth(buf);
+    display.fillRect(cx - w / 2 - 5, cy - 7, w + 10, 16);
+    display.setColor(UIColor::window_bkg);
+    display.drawTextCentered(cx, cy - 3, buf);
+  }
+
+  void drawModeMenu(DisplayDriver& display) {
+    static const Str kLabels[KB_DIR_COUNT] = { Str::MODE_UPPER, Str::MODE_DIGITS, Str::MODE_LOWER, Str::MODE_PUNCT };
+    static const KbMode kModes[KB_DIR_COUNT] = { KbMode::UPPER, KbMode::DIGITS, KbMode::LOWER, KbMode::PUNCT };
+    KbMode hl; bool have_hl = _state.modeChoiceHighlighted(hl);
+    drawDirLabel(display, display.width() / 2, 16, T(kLabels[0]), have_hl && hl == kModes[0], true);   // Up = ABC
+    drawDirLabel(display, display.width() - 2, 31, T(kLabels[1]), have_hl && hl == kModes[1], false);  // Right = 123
+    drawDirLabel(display, display.width() / 2, 46, T(kLabels[2]), have_hl && hl == kModes[2], true);   // Down = abc
+    drawDirLabel(display, 2, 31, T(kLabels[3]), have_hl && hl == kModes[3], false);                    // Left = ?!
+  }
+
+  void drawFinishConfirm(DisplayDriver& display) {
+    bool isSend, have = _state.finishChoiceHighlighted(isSend);
+    drawDirLabel(display, display.width() / 2, 16, finishActionLabel(), have && isSend, true);
+    drawDirLabel(display, display.width() / 2, 46, "Cancel", have && !isSend, true);
+  }
+
+  // Same visual technique as HierarchicalTextEditorScreen::drawDirOption()
+  // -- inverted (light bar, dark text) when highlighted, deliberately
+  // duplicated rather than shared (small, keeps each screen self-contained).
+  void drawDirLabel(DisplayDriver& display, int x, int y, const char* text, bool highlighted, bool centered) {
+    if (!text || text[0] == 0) return;
+    display.setColor(UIColor::primary_txt);
+    if (highlighted) {
+      int w = display.getTextWidth(text);
+      int hx = centered ? x - w / 2 : (x > display.width() / 2 ? x - w : x);
+      display.fillRect(hx - 1, y - 1, w + 2, 10);
+      display.setColor(UIColor::window_bkg);
+      display.setCursor(hx, y);
+      display.print(text);
+    } else if (centered) {
+      display.drawTextCentered(x, y, text);
+    } else if (x > display.width() / 2) {
+      display.drawTextRightAlign(x, y, text);
+    } else {
+      display.drawTextLeftAlign(x, y, text);
+    }
+  }
+
+  // finish()/doRename()/doAddHashtag()/doComposeChannel()/doComposeContact()/
+  // finishActionLabel() below are intentionally identical in behavior to
+  // HierarchicalTextEditorScreen's own (see its comments for the full
+  // rationale on each) -- only _state's type and this class's own _buf differ.
+  void finish() {
+    if (_state.textLen() == 0) {
+      Str alert = (_purpose == Purpose::RENAME_NODE) ? Str::ENTER_A_NAME
+                : (_purpose == Purpose::ADD_HASHTAG_CHANNEL) ? Str::ENTER_A_NAME
+                : Str::ENTER_A_MESSAGE;
+      _task->showAlert(T(alert), 1200);
+      _state.handleKey(KEY_CANCEL);
+      return;
+    }
+
+    char utf8[BUF_CAP * 2];
+    display.translateBlocksToUTF8(utf8, _state.text(), sizeof(utf8));
+
+    switch (_purpose) {
+      case Purpose::RENAME_NODE:             doRename(utf8); break;
+      case Purpose::ADD_HASHTAG_CHANNEL:      doAddHashtag(utf8); break;
+      case Purpose::COMPOSE_CHANNEL_MESSAGE:  doComposeChannel(utf8); break;
+      case Purpose::COMPOSE_CONTACT_MESSAGE:  doComposeContact(utf8); break;
+    }
+  }
+
+  const char* finishActionLabel() const {
+    switch (_purpose) {
+      case Purpose::RENAME_NODE:            return "Save";
+      case Purpose::ADD_HASHTAG_CHANNEL:     return "Add";
+      case Purpose::COMPOSE_CHANNEL_MESSAGE:
+      case Purpose::COMPOSE_CONTACT_MESSAGE:
+      default:                               return "Send";
+    }
+  }
+
+  void doRename(const char* utf8_name) {
+    strncpy(_prefs->node_name, utf8_name, sizeof(_prefs->node_name) - 1);
+    _prefs->node_name[sizeof(_prefs->node_name) - 1] = 0;
+    the_mesh.savePrefs();
+    _nav->pop();
+  }
+
+  void doAddHashtag(const char* utf8_tag) {
+    const char* tag = utf8_tag;
+    while (*tag == '#') tag++;
+    if (*tag == 0) { _task->showAlert(T(Str::ENTER_A_NAME), 1200); return; }
+
+    char full_name[32];
+    int full_len = snprintf(full_name, sizeof(full_name), "#%s", tag);
+    if (full_len >= (int)sizeof(full_name)) {
+      _task->showAlert(T(Str::NAME_TOO_LONG), 1200);
+      return;
+    }
+
+    uint8_t secret[32];
+    memset(secret, 0, sizeof(secret));
+    mesh::Utils::sha256(secret, 16, (const uint8_t*)full_name, strlen(full_name));
+
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails existing;
+      if (!the_mesh.getChannel(idx, existing) || existing.name[0] == 0) continue;
+      if (strcmp(existing.name, full_name) == 0 ||
+          memcmp(existing.channel.secret, secret, sizeof(secret)) == 0) {
+        _task->showAlert(T(Str::ALREADY_JOINED), 1200);
+        return;
+      }
+    }
+
+    int freeIdx = -1;
+    for (int idx = 0; idx < MAX_GROUP_CHANNELS; idx++) {
+      ChannelDetails tmp;
+      if (the_mesh.getChannel(idx, tmp) && tmp.name[0] == 0) { freeIdx = idx; break; }
+    }
+    if (freeIdx < 0) { _task->showAlert(T(Str::CHANNELS_FULL), 1200); return; }
+
+    ChannelDetails details;
+    memset(&details, 0, sizeof(details));
+    strncpy(details.name, full_name, sizeof(details.name) - 1);
+    memcpy(details.channel.secret, secret, sizeof(details.channel.secret));
+
+    if (the_mesh.setChannelAndSave(freeIdx, details) == MyMesh::SetChannelResult::OK) {
+      _task->showAlert(T(Str::CHANNEL_ADDED), 1000);
+      _nav->pop();
+    } else {
+      _task->showAlert(T(Str::SAVE_FAILED), 1200);
+    }
+  }
+
+  void doComposeChannel(const char* utf8_text) {
+    if (the_mesh.sendChannelMessage(_channel_idx, utf8_text)) {
+      _task->showAlert(T(Str::MESSAGE_SENT), 1000);
+      _nav->pop();
+    } else {
+      _task->showAlert(T(Str::SEND_FAILED), 1200);
+    }
+  }
+
+  void doComposeContact(const char* utf8_text) {
+    if (the_mesh.sendContactMessage(_recipient, utf8_text)) {
+      _task->showAlert(T(Str::MESSAGE_SENT), 1000);
+      _nav->pop();
+    } else {
+      _task->showAlert(T(Str::SEND_FAILED), 1200);
+    }
+  }
+
+  NavStack* _nav;
+  UITask* _task;
+  NodePrefs* _prefs;
+  Purpose _purpose = Purpose::RENAME_NODE;
+  uint8_t _channel_idx = 0;
+  ContactInfo _recipient;
+  char _buf[BUF_CAP];
+  T9InputState _state;
 };
 
 class SplashScreen : public UIScreen {
@@ -1203,10 +1541,12 @@ public:
   static const int ROW_H = 12;
   enum Field { F_YEAR, F_MONTH, F_DAY, F_HOUR, F_MIN, F_SEC };
 
-  TimeScreen(UITask* task, mesh::RTCClock* rtc) : _task(task), _rtc(rtc) {}
+  TimeScreen(UITask* task, mesh::RTCClock* rtc, NodePrefs* prefs) : _task(task), _rtc(rtc), _prefs(prefs) {}
 
+  // Every field here is the LOCAL wall-clock value (UTC + tz_offset_minutes)
+  // -- apply() below converts back to UTC before it ever reaches the RTC.
   void reload() {
-    DateTime now(_rtc->getCurrentTime());
+    DateTime now(utcToLocal(_rtc->getCurrentTime(), _prefs));
     _year = now.year(); _month = now.month(); _day = now.day();
     _hour = now.hour(); _min = now.minute(); _sec = now.second();
     _sel = 0; _top = 0;
@@ -1302,7 +1642,7 @@ public:
         if (!_confirm_choice_set) return true;   // nothing picked yet -- no-op
         if (_confirm_apply) {
           DateTime dt(_year, _month, _day, _hour, _min, _sec);
-          _rtc->setCurrentTime(dt.unixtime());
+          _rtc->setCurrentTime(localToUtc(dt.unixtime(), _prefs));
         }
         _confirming = false;
         return true;
@@ -1399,6 +1739,7 @@ private:
 
   UITask* _task;
   mesh::RTCClock* _rtc;
+  NodePrefs* _prefs;
   int _year = 2026, _month = 1, _day = 1, _hour = 0, _min = 0, _sec = 0;
   int _sel = 0, _top = 0;
   bool _editing = false;
@@ -1459,8 +1800,8 @@ class ToolsScreen : public UIScreen {
 public:
   static const int VISIBLE_ROWS = 3;   // see RadioAdvancedScreen's identical comment (hint-bar overlap at 4)
   static const int ROW_H = 12;
-  static const int ROW_COUNT = 4;
-  enum Row { R_CLIENT_REPEAT, R_RX_GAIN, R_SEND_TEST, R_DEVICE_INFO };
+  static const int ROW_COUNT = 6;
+  enum Row { R_CLIENT_REPEAT, R_RX_GAIN, R_TIMEZONE, R_KEYBOARD_STYLE, R_SEND_TEST, R_DEVICE_INFO };
 
   ToolsScreen(NavStack* nav, UITask* task, NodePrefs* prefs, UIScreen* device_info)
     : _nav(nav), _task(task), _prefs(prefs), _device_info(device_info) {}
@@ -1526,13 +1867,33 @@ public:
           radio_driver.setRxBoostedGainMode(_prefs->rx_boosted_gain);   // takes effect immediately, same as CommonCLI's "set rxboost"
           the_mesh.savePrefs();
           break;
+        case R_KEYBOARD_STYLE:
+          // Takes effect on the very next gotoX() call -- see
+          // UITask::activeTextEditor(), both editor screens already exist.
+          _prefs->keyboard_style_t9 = !_prefs->keyboard_style_t9;
+          the_mesh.savePrefs();
+          break;
         case R_SEND_TEST:
           sendTestMessage();
           break;
         case R_DEVICE_INFO:
           _nav->push(_device_info);
           break;
+        default: break;   // R_TIMEZONE -- adjusted with Left/Right below, not Enter
       }
+      return true;
+    }
+    // Left/Right step the timezone offset by 30 minutes (covers half-hour
+    // zones like India/Newfoundland, not just whole hours) while that row
+    // is selected -- everywhere else on this screen is Enter-only, so this
+    // only fires for R_TIMEZONE, never stealing Left/Right from NavStack.
+    if ((c == KEY_LEFT || c == KEY_RIGHT) && (Row)_sel == R_TIMEZONE) {
+      int step = (c == KEY_RIGHT) ? 30 : -30;
+      int updated = (int)_prefs->tz_offset_minutes + step;
+      if (updated > 840) updated = -720;    // wrap UTC+14 -> UTC-12
+      if (updated < -720) updated = 840;
+      _prefs->tz_offset_minutes = (int16_t)updated;
+      the_mesh.savePrefs();
       return true;
     }
     if (c == KEY_CANCEL) return _nav->pop();
@@ -1542,20 +1903,34 @@ public:
 private:
   static const char* rowLabel(Row r) {
     switch (r) {
-      case R_CLIENT_REPEAT: return "Client repeat";
-      case R_RX_GAIN:       return "RX gain";
-      case R_SEND_TEST:     return "Send test";
-      case R_DEVICE_INFO:   return "Device info";
+      case R_CLIENT_REPEAT:   return "Client repeat";
+      case R_RX_GAIN:         return "RX gain";
+      case R_TIMEZONE:        return "Timezone";
+      case R_KEYBOARD_STYLE:  return "Keyboard";
+      case R_SEND_TEST:       return "Send test";
+      case R_DEVICE_INFO:     return "Device info";
     }
     return "?";
   }
 
   const char* rowValue(Row r) {
     switch (r) {
-      case R_CLIENT_REPEAT: return _prefs->isRepeatEn() ? "ON" : "OFF";
-      case R_RX_GAIN:       return _prefs->rx_boosted_gain ? "Boost" : "Normal";
-      default:              return nullptr;   // action rows -- no value column
+      case R_CLIENT_REPEAT:  return _prefs->isRepeatEn() ? "ON" : "OFF";
+      case R_RX_GAIN:        return _prefs->rx_boosted_gain ? "Boost" : "Normal";
+      case R_TIMEZONE:       return formatTz();
+      case R_KEYBOARD_STYLE: return _prefs->keyboard_style_t9 ? "Grid" : "Tree";
+      default:               return nullptr;   // action rows -- no value column
     }
+  }
+
+  // "UTC", "+05:30", "-02:00" -- static buffer is fine, only ever read
+  // immediately by rowValue()'s caller before the next render() call.
+  const char* formatTz() {
+    int off = _prefs->tz_offset_minutes;
+    if (off == 0) return "UTC";
+    static char buf[8];
+    snprintf(buf, sizeof(buf), "%c%02d:%02d", off < 0 ? '-' : '+', abs(off) / 60, abs(off) % 60);
+    return buf;
   }
 
   // Finds the channel named "#bot" (if joined) and sends it the literal
@@ -1878,8 +2253,8 @@ public:
     // Combined time+sender row, drawn in the compact font so the sender
     // name has room; sender is only meaningful for incoming (outgoing is
     // always "you", kept as the existing "> " marker, no name needed).
-    DateTime dt(msg.timestamp);
-    DateTime now(_rtc->getCurrentTime());
+    DateTime dt(utcToLocal(msg.timestamp, the_mesh.getNodePrefs()));
+    DateTime now(utcToLocal(_rtc->getCurrentTime(), the_mesh.getNodePrefs()));
     bool is_today = dt.year() == now.year() && dt.month() == now.month() && dt.day() == now.day();
     char timebuf[16];
     bool outgoing = (msg.flags & MSG_LOG_FLAG_OUTGOING) != 0;
@@ -2020,7 +2395,13 @@ public:
       int idx = _top + vi;
       if (idx >= n) break;
       ContactInfo c;
-      the_mesh.getContactByIdx(idx, c);
+      // getContactByIdx() is 0-based over ALL slots, including the
+      // MAX_ANON_CONTACTS reserved anon-request slots at the front of the
+      // array -- getNumContacts() (used for `n` above) already excludes
+      // those, so this UI's own 0-based `idx` needs the same offset added
+      // back before indexing, or it reads the (always-empty) reserved
+      // slots instead of real contacts.
+      the_mesh.getContactByIdx(idx + MAX_ANON_CONTACTS, c);
       int y = 14 + vi * ROW_H;
       if (idx == _sel) {
         display.setColor(UIColor::primary_txt);
@@ -2059,7 +2440,7 @@ public:
     }
     if (c == KEY_ENTER && n > 0) {
       ContactInfo ci;
-      if (the_mesh.getContactByIdx(_sel, ci)) {
+      if (the_mesh.getContactByIdx(_sel + MAX_ANON_CONTACTS, ci)) {
         _detail->setContact(ci, _rtc);
         _nav->push(_detail);
       }
@@ -2185,7 +2566,7 @@ public:
     // a color, is what actually distinguishes outgoing from received here.
     // No _rtc/is-today logic here -- this screen doesn't take a
     // mesh::RTCClock* and doesn't need one.
-    DateTime dt(msg.timestamp);
+    DateTime dt(utcToLocal(msg.timestamp, the_mesh.getNodePrefs()));
     char timebuf[16];
     bool outgoing = (msg.flags & MSG_LOG_FLAG_OUTGOING) != 0;
     snprintf(timebuf, sizeof(timebuf), "%s%02d:%02d %d %s", outgoing ? "> " : "",
@@ -2531,6 +2912,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   channel_messages = new ChannelMessagesScreen(&_nav, this);
   channel_list = new ChannelListScreen(&_nav, (ChannelMessagesScreen*)channel_messages, this);
   text_editor = new HierarchicalTextEditorScreen(&_nav, this, node_prefs);
+  t9_text_editor = new T9GridTextEditorScreen(&_nav, this, node_prefs);
 
   radio_confirm = new RadioApplyConfirmScreen(&_nav, this, node_prefs);
   radio_advanced = new RadioAdvancedScreen(&_nav, node_prefs);
@@ -2554,7 +2936,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 
   radio_screen = new RadioScreen(&_nav, node_prefs, radio_menu);
 
-  time_screen = new TimeScreen(this, &rtc_clock);
+  time_screen = new TimeScreen(this, &rtc_clock, node_prefs);
 
   device_info = new DeviceInfoScreen(&_nav);
   tools_screen = new ToolsScreen(&_nav, this, node_prefs, device_info);
@@ -2680,30 +3062,40 @@ void UITask::gotoHomePage(uint8_t page) {
   setCurrScreen(home);
 }
 
+// Which concrete editor is "active" right now -- see the field comments in
+// UITask.h. Both screens are always constructed (in begin()), so this can
+// change (via NodePrefs::keyboard_style_t9, flipped from ToolsScreen) and
+// take effect on the very next gotoX() call, no rebuild/reboot needed.
+TextEntryScreen* UITask::activeTextEditor() {
+  return _node_prefs->keyboard_style_t9
+    ? (TextEntryScreen*) t9_text_editor
+    : (TextEntryScreen*) text_editor;
+}
+
 void UITask::gotoRenameNode() {
-  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
-  ed->reset(HierarchicalTextEditorScreen::Purpose::RENAME_NODE, _node_prefs->node_name, sizeof(_node_prefs->node_name) - 1);
-  _nav.push(text_editor);
+  auto* ed = activeTextEditor();
+  ed->reset(TextEntryScreen::Purpose::RENAME_NODE, _node_prefs->node_name, sizeof(_node_prefs->node_name) - 1);
+  _nav.push(ed);
 }
 
 void UITask::gotoAddHashtagChannel() {
-  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
-  ed->reset(HierarchicalTextEditorScreen::Purpose::ADD_HASHTAG_CHANNEL, nullptr, 25);   // "#" + up to 25 chars still fits ChannelDetails::name[32]-1
-  _nav.push(text_editor);
+  auto* ed = activeTextEditor();
+  ed->reset(TextEntryScreen::Purpose::ADD_HASHTAG_CHANNEL, nullptr, 25);   // "#" + up to 25 chars still fits ChannelDetails::name[32]-1
+  _nav.push(ed);
 }
 
 void UITask::gotoComposeChannelMessage(uint8_t channel_idx) {
-  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
-  ed->reset(HierarchicalTextEditorScreen::Purpose::COMPOSE_CHANNEL_MESSAGE, nullptr, 64);
+  auto* ed = activeTextEditor();
+  ed->reset(TextEntryScreen::Purpose::COMPOSE_CHANNEL_MESSAGE, nullptr, 64);
   ed->setChannelIdx(channel_idx);
-  _nav.push(text_editor);
+  _nav.push(ed);
 }
 
 void UITask::gotoComposeContactMessage(const ContactInfo& recipient) {
-  auto* ed = (HierarchicalTextEditorScreen*) text_editor;
-  ed->reset(HierarchicalTextEditorScreen::Purpose::COMPOSE_CONTACT_MESSAGE, nullptr, 64);
+  auto* ed = activeTextEditor();
+  ed->reset(TextEntryScreen::Purpose::COMPOSE_CONTACT_MESSAGE, nullptr, 64);
   ed->setRecipient(recipient);
-  _nav.push(text_editor);
+  _nav.push(ed);
 }
 
 void UITask::gotoContactMessages(const ContactInfo& contact) {
